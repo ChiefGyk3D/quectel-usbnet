@@ -47,6 +47,9 @@ MMCLI=${MMCLI:-mmcli}
 SYSTEMCTL=${SYSTEMCTL:-systemctl}
 SLEEP_HOOK_DIR=${SLEEP_HOOK_DIR:-/usr/lib/systemd/system-sleep}
 LIBEXEC_DIR=${LIBEXEC_DIR:-/usr/local/libexec}
+# The hook's single-flight lock lives in a directory only root can write.
+LOCK_DIR=${QUECTEL_LOCK_DIR:-/run}
+LOCK_FILE="$LOCK_DIR/quectel-usbnet-recover.lock"
 HOOK_NAME="quectel-usbnet-recover"
 COPY_NAME="quectel-usbnet"
 # The "root" that must own the installed copy. Constants, not environment: the
@@ -367,7 +370,8 @@ wait_for_modem() {
 # sha256 of a file, computed here and never taken from a file's own say-so.
 file_sha256() {
   command -v sha256sum >/dev/null 2>&1 || return 1
-  sha256sum -- "$1" 2>/dev/null | cut -d' ' -f1
+  [ -f "$1" ] || return 1
+  timeout 5 sha256sum -- "$1" 2>/dev/null </dev/null | cut -d' ' -f1
 }
 
 # Reports the resume hook: installed or not, whether its root-owned copy is safe
@@ -380,8 +384,8 @@ status_hook_lines() {
   mine=$(file_sha256 "$self" || true)
   if hook_is_ours "$hook"; then
     say "resume hook:   installed ($hook)"
-    if ! grep -qF -- "--from-hook" "$hook"; then
-      say "               old hook: it does not pass --from-hook; run: sudo quectel-usbnet install-resume-hook"
+    if ! grep -qF -- "--from-hook" "$hook" || ! grep -qF -- "flock" "$hook"; then
+      say "               old hook: it lacks --from-hook or the single-flight lock; run: sudo quectel-usbnet install-resume-hook"
     fi
     if [ -f "$copy" ] && [ ! -L "$copy" ]; then
       root_safe "$copy" f && root_safe "$LIBEXEC_DIR" d ||
@@ -403,6 +407,8 @@ status_hook_lines() {
   onpath=$(command -v quectel-usbnet 2>/dev/null || true)
   if [ -z "$onpath" ]; then
     say "tool on PATH:  none found"
+  elif [ ! -f "$(readlink -f "$onpath")" ]; then
+    say "tool on PATH:  $onpath is not a regular file; not hashed"
   else
     theirs=$(file_sha256 "$(readlink -f "$onpath")" || true)
     if [ -z "$mine" ] || [ -z "$theirs" ]; then
@@ -625,6 +631,14 @@ rc_rung4() {
   rc_observe
 }
 
+# True when $1 is a device directory that reports 2c7c:0620 right now. Read again
+# before every write, so a device that went away or was replaced is never written to.
+rc_is_target() {
+  [ -d "$1" ] &&
+    [ "$(cat "$1/idVendor" 2>/dev/null || true)" = "$QUECTEL_VID" ] &&
+    [ "$(cat "$1/idProduct" 2>/dev/null || true)" = "$RECOVER_PID" ]
+}
+
 # Rung 4b: for a device sysfs still lists but the firmware does not answer.
 # The device is found by VID:PID, never by a bus path. Where the kernel exposes a
 # per-port 'disable' control on the parent hub port, the port is switched off and
@@ -649,15 +663,29 @@ rc_rung4b() {
     fi
     portdir="$USB_SYSFS/$hub/$hub:1.0/$hub-port$port"
     if [ -w "$portdir/disable" ] && [ ! -L "$portdir/disable" ]; then
+      if ! rc_is_target "$d"; then
+        say "    $name: no longer reports $QUECTEL_VID:$RECOVER_PID; not touching the port"
+        continue
+      fi
       say "    $name: hub port $hub-port$port: disable 1, then 0"
       sysfs_write 1 "$portdir/disable" || say "    could not write $portdir/disable"
       rc_pause 2
+      # Always switch the port back on: the device is gone while it is off, and a
+      # port left off would never bring the modem back.
       sysfs_write 0 "$portdir/disable" || say "    could not write $portdir/disable"
       done_any=true
     elif [ -L "$d/driver" ] && drv=$(basename "$(readlink "$d/driver")") && [[ $drv =~ ^[A-Za-z0-9_-]+$ ]]; then
+      if ! rc_is_target "$d"; then
+        say "    $name: no longer reports $QUECTEL_VID:$RECOVER_PID; not unbinding"
+        continue
+      fi
       say "    $name: no per-port power control here; unbinding and rebinding driver $drv"
       sysfs_write "$name" "$USB_DRIVERS/$drv/unbind" || say "    could not unbind $name"
       rc_pause 2
+      if [ -e "$d" ] && ! rc_is_target "$d"; then
+        say "    $name: now a different device; not binding it"
+        continue
+      fi
       sysfs_write "$name" "$USB_DRIVERS/$drv/bind" || say "    could not bind $name"
       done_any=true
     else
@@ -876,15 +904,33 @@ $HOOK_MARK
 # with a 300 second limit, output to the journal (tag quectel-usbnet). It passes
 # --from-hook: after a resume no cellular session exists to protect. Remove the file to turn it off.
 tool="$tool"
+lock="$LOCK_FILE"
 log() { \${QUECTEL_RESUME_LOGGER:-logger -t quectel-usbnet}; }
 safe() { [ -n "\$(find "\$1" -maxdepth 0 -type "\$2" -user $ROOT_UID ! -perm /022 2>/dev/null)" ]; }
+private() { [ -n "\$(find "\$1" -maxdepth 0 -type f -user $ROOT_UID ! -perm /077 2>/dev/null)" ]; }
 case "\$1" in
   post)
     if ! { safe "\$tool" f && safe "\${tool%/*}" d; }; then
       echo "refusing to run \$tool: it is not a root-owned regular file in a root-owned directory that only root can write" | log
       exit 0
     fi
-    ( sleep "\${QUECTEL_RESUME_DELAY:-5}"; timeout 300 "\$tool" recover --from-hook 2>&1 | log ) >/dev/null 2>&1 &
+    if ! command -v flock >/dev/null 2>&1 || ! safe "\${lock%/*}" d || [ -L "\$lock" ] || { [ -e "\$lock" ] && ! private "\$lock"; }; then
+      echo "refusing to run: flock is missing or \$lock is not a private root-owned file in a root-owned directory" | log
+      exit 0
+    fi
+    # One recovery at a time. The lock is held by the whole background run (the
+    # tool and the logger inherit descriptor 9), and the kernel drops it when
+    # they exit, so a crash cannot leave it stuck.
+    (
+      sleep "\${QUECTEL_RESUME_DELAY:-5}"
+      umask 077
+      exec 9>>"\$lock"
+      if ! flock -n 9; then
+        echo "recovery already running; this resume does nothing" | log
+        exit 0
+      fi
+      timeout 300 "\$tool" recover --from-hook 2>&1 | log
+    ) >/dev/null 2>&1 &
     ;;
 esac
 exit 0
