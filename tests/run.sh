@@ -593,6 +593,12 @@ ln -s "$tmp/elsewhere" "$LOCK_FILE"
 sleep 0.5
 expect_eq "a symlinked lock file is refused" "$(grep -c 'recover started' "$HOOK_LOG")" 0
 rm -f "$LOCK_FILE"
+ln -s "$tmp/nonexistent-target" "$LOCK_FILE"
+"$hook" post suspend
+sleep 0.5
+expect_eq "a dangling symlinked lock file is refused" "$(grep -c 'recover started' "$HOOK_LOG")" 0
+if [ -e "$tmp/nonexistent-target" ]; then fail "the lock path was not followed to create a file"; else ok "the lock path was not followed to create a file"; fi
+rm -f "$LOCK_FILE" "$tmp/nonexistent-target"
 export QUECTEL_RESUME_LOGGER=$saved_logger
 rm -f "$RELEASE"
 cmd_install_resume_hook --tool "$hooktool" >/dev/null
