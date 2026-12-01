@@ -356,6 +356,14 @@ echo failed >"$STATE/mm_state"
 echo unmanaged >"$STATE/nm_state"
 run_recover </dev/null
 expect_not_called "unmanaged device but the modem is not working: no manage attempt" "managed yes"
+# a device name that is not cdc-wdmN never reaches nmcli
+saved_nm_states=$(declare -f nm_wwan_states)
+nm_wwan_states() { echo "cdc-wdm0;evil unmanaged"; }
+scenario none listed
+echo enabled >"$STATE/mm_state"
+run_recover --from 2 </dev/null
+expect_not_called "a odd device name is never passed to nmcli device set" "device set"
+eval "$saved_nm_states"
 # registered and connected modems stay healthy: nothing is touched
 for st in registered connected enabled searching connecting; do
   scenario none listed
