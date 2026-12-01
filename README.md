@@ -79,7 +79,7 @@ quectel-usbnet recover --dry-run     # print the ladder, touch nothing
 quectel-usbnet recover
 ```
 
-It climbs a ladder and stops at the first rung after which `mmcli -L` lists a modem whose state is `enabled`, `searching`, `registered`, `connecting` or `connected`, and `nmcli device` shows the `cdc-wdm` device as neither `unavailable` nor `unmanaged`. A modem that is merely listed does not count: after one real resume the modem object came back `disabled` and NetworkManager had given up on the device. A state `recover` cannot read or does not know counts as not healthy, so it acts. A registered or connected modem is left alone. Each rung prints what it did and what it then observed.
+It climbs a ladder and stops at the first rung after which `mmcli -L` lists a modem whose state is `enabled`, `searching`, `registered`, `connecting` or `connected`, and `nmcli device` shows the `cdc-wdm` device as neither `unavailable` nor `unmanaged`. A modem that is merely listed does not count: after one real resume the modem object came back `disabled` and NetworkManager had given up on the device. If `recover` cannot read the modem's state, or does not recognize it, it treats the modem as not healthy and acts. A registered or connected modem is left alone. Each rung prints what it did and what it then observed.
 
 1. `nmcli radio wwan on`. A resume can leave the WWAN radio software-disabled.
 2. `mmcli -m <n> --enable`, for a listed modem whose state is `disabled`. Then, if NetworkManager has a `cdc-wdm` device `unmanaged` and the modem is in a working state, `nmcli device set <dev> managed yes` and `nmcli device connect <dev>`.
