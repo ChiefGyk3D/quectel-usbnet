@@ -133,11 +133,33 @@ case "$name $*" in
   "nmcli radio wwan on")
     fix radio
     ;;
+  "nmcli device set cdc-wdm0 managed yes")
+    touch "$STATE/managed"
+    ;;
+  "nmcli device connect cdc-wdm0")
+    [ -e "$STATE/managed" ] && [ -e "$STATE/mm_ok" ] && fix manage
+    ;;
   "nmcli -t -f DEVICE,TYPE,STATE device")
     echo "wlan0:wifi:connected"
-    if [ -e "$STATE/healthy" ]; then echo "cdc-wdm0:gsm:connected"; else echo "cdc-wdm0:gsm:unavailable"; fi
+    if [ -e "$STATE/healthy" ]; then
+      echo "cdc-wdm0:gsm:connected"
+    elif [ -e "$STATE/nm_state" ]; then
+      echo "cdc-wdm0:gsm:$(cat "$STATE/nm_state")"
+    else
+      echo "cdc-wdm0:gsm:unavailable"
+    fi
     ;;
   "mmcli -L")
+    if [ -e "$STATE/absent" ]; then
+      # a modem object that appears only after N listings (a late object)
+      c=$(cat "$STATE/lcount" 2>/dev/null || echo 0)
+      if [ "$c" -lt "$(cat "$STATE/absent")" ]; then
+        echo $((c + 1)) >"$STATE/lcount"
+        echo "No modems were found" >&2
+        exit 0
+      fi
+      touch "$STATE/listed"
+    fi
     if [ -e "$STATE/healthy" ] || [ -e "$STATE/listed" ]; then
       echo "    /org/freedesktop/ModemManager1/Modem/22 [Quectel] EM160R-GL"
     else
@@ -145,14 +167,18 @@ case "$name $*" in
     fi
     ;;
   "mmcli -m 22 -K")
-    if [ -e "$STATE/enabled" ] || [ -e "$STATE/healthy" ]; then
+    if [ -e "$STATE/mm_unreadable" ]; then
+      exit 1
+    elif [ -e "$STATE/enabled" ] || [ -e "$STATE/healthy" ]; then
       echo "modem.generic.state                      : enabled"
+    elif [ -e "$STATE/mm_state" ]; then
+      echo "modem.generic.state                      : $(cat "$STATE/mm_state")"
     else
       echo "modem.generic.state                      : disabled"
     fi
     ;;
   "mmcli -m 22 --enable")
-    touch "$STATE/enabled"
+    touch "$STATE/enabled" "$STATE/mm_ok"
     fix enable
     ;;
   "systemctl restart ModemManager")
@@ -302,6 +328,93 @@ done
 scenario none
 RECOVER_MM_WAIT=2 run_recover
 expect_eq "bounded waits: a modem that never comes back ends in exit 1" "$code" 1
+
+# --- health: a listed modem is not enough (issue #34) ---------------------------
+# listed but disabled, and NetworkManager has the device unmanaged: not healthy.
+scenario none listed
+echo unmanaged >"$STATE/nm_state"
+run_recover --dry-run
+expect_contains "dry run names the NetworkManager manage step" "$out" "managed yes"
+scenario none listed
+echo unmanaged >"$STATE/nm_state"
+if rc_healthy; then fail "a disabled modem with an unmanaged device is not healthy"; else ok "a disabled modem with an unmanaged device is not healthy"; fi
+# the sequence from the failed resume: the object appears late, disabled, and the
+# device is unmanaged. Rung 2 enables it, then asks NetworkManager to manage it.
+scenario manage
+echo 3 >"$STATE/absent"
+echo unmanaged >"$STATE/nm_state"
+run_recover </dev/null
+expect_eq "late disabled modem with an unmanaged device: recovered, exit 0" "$code" 0
+expect_called "the modem is enabled" "mmcli -m 22 --enable"
+expect_called "NetworkManager is asked to manage the device" "nmcli device set cdc-wdm0 managed yes"
+expect_called "NetworkManager is asked to reconnect the device" "nmcli device connect cdc-wdm0"
+expect_not_called "the manage step avoids the heavier rungs: no ModemManager restart" "restart ModemManager"
+expect_not_called "the manage step avoids the heavier rungs: no sysfs write" "sysfs_write"
+# an unmanaged device with a modem that is not working is left alone (nothing to manage yet)
+scenario none listed
+echo failed >"$STATE/mm_state"
+echo unmanaged >"$STATE/nm_state"
+run_recover </dev/null
+expect_not_called "unmanaged device but the modem is not working: no manage attempt" "managed yes"
+# registered and connected modems stay healthy: nothing is touched
+for st in registered connected enabled searching connecting; do
+  scenario none listed
+  echo "$st" >"$STATE/mm_state"
+  echo connected >"$STATE/nm_state"
+  run_recover </dev/null
+  expect_eq "a $st modem is healthy: exit 0" "$code" 0
+  expect_contains "a $st modem is healthy: says so" "$out" "already healthy"
+  expect_not_called "a $st modem is left alone: no radio toggle" "radio wwan on"
+  expect_not_called "a $st modem is left alone: no enable" "--enable"
+  expect_not_called "a $st modem is left alone: no manage" "managed yes"
+done
+# an unknown, failed or unreadable state is not healthy, and the ladder stays bounded
+for st in failed unknown locked initializing; do
+  scenario none listed
+  echo "$st" >"$STATE/mm_state"
+  echo connected >"$STATE/nm_state"
+  run_recover </dev/null
+  expect_eq "a $st modem is not healthy and nothing heals it: bounded, exit 1" "$code" 1
+  expect_called "a $st modem makes the ladder act" "radio wwan on"
+done
+scenario none listed
+touch "$STATE/mm_unreadable"
+echo connected >"$STATE/nm_state"
+run_recover </dev/null
+expect_eq "an unreadable modem state is not healthy: exit 1" "$code" 1
+expect_called "an unreadable modem state makes the ladder act" "radio wwan on"
+# NetworkManager unmanaged alone is enough to act, even with a working modem state
+scenario manage listed
+echo enabled >"$STATE/mm_state"
+touch "$STATE/mm_ok"
+echo unmanaged >"$STATE/nm_state"
+run_recover </dev/null
+expect_eq "an enabled modem with an unmanaged device is recovered by the manage step" "$code" 0
+expect_called "an enabled modem with an unmanaged device: manage then connect" "nmcli device connect cdc-wdm0"
+# a late modem object in hook mode: the retry loop finds it without the heavy rungs
+scenario none
+echo 5 >"$STATE/absent"
+echo connected >"$STATE/nm_state"
+echo registered >"$STATE/mm_state"
+run_recover --from-hook </dev/null
+expect_eq "hook mode: a modem object that appears late is found: exit 0" "$code" 0
+expect_not_called "hook mode: the late object needs no ModemManager restart" "restart ModemManager"
+expect_not_called "hook mode: the late object needs no AT reset" "at_cmd"
+scenario none
+echo 400 >"$STATE/absent"
+RECOVER_HOOK_ITER=3 run_recover --from-hook </dev/null
+expect_eq "hook mode: a modem object that never appears ends in exit 1" "$code" 1
+# status says what recover would do
+scenario none listed
+echo unmanaged >"$STATE/nm_state"
+out=$(status_health_lines 2>&1)
+expect_contains "status shows the modem state" "$out" "modem 22 disabled"
+expect_contains "status says recover would act" "$out" "would act"
+scenario none listed
+echo registered >"$STATE/mm_state"
+echo connected >"$STATE/nm_state"
+out=$(status_health_lines 2>&1)
+expect_contains "status says a registered modem is healthy" "$out" "would find this healthy"
 
 # --- rung 4b: USB port power cycle, found by VID:PID through sysfs -------------
 export USB_DRIVERS="$tmp/usbdrivers"

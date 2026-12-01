@@ -95,9 +95,11 @@ set      Changes state. Stops ModemManager, reads the current mode (printed so
          with sudo.
 recover  Restores the modem and networking after a suspend/resume dropout,
          with no internet needed. Climbs a ladder and stops at the first rung
-         after which ModemManager lists a modem and NetworkManager shows the
-         cdc-wdm device as not unavailable: 1 nmcli radio wwan on, 2 mmcli
-         --enable, 3 restart ModemManager, 4 toggle USB authorized 0/1, 5
+         after which ModemManager lists a modem that is enabled, searching,
+         registered, connecting or connected and NetworkManager shows the
+         cdc-wdm device as neither unavailable nor unmanaged: 1 nmcli radio
+         wwan on, 2 mmcli --enable (and nmcli device set/connect for an
+         unmanaged cdc-wdm device), 3 restart ModemManager, 4 toggle USB authorized 0/1, 5
          USB port power cycle (rung 4b), AT+CFUN=1,1 (rung 5, asked first, or
          --yes). Rungs 3 to 5 need root; it re-runs itself with sudo or pkexec.
          --dry-run prints the ladder only. --from-hook is what the resume hook
@@ -421,6 +423,23 @@ status_hook_lines() {
   fi
 }
 
+# What recover would conclude: the modem state, the NetworkManager state, and
+# whether that counts as healthy.
+status_health_lines() {
+  local idx st line=""
+  while read -r idx; do
+    [ -n "$idx" ] || continue
+    st=$(mm_modem_state "$idx")
+    line+="modem $idx ${st:-unreadable}; "
+  done < <(mm_modem_indexes)
+  say "modem state:   ${line:-no modem listed; }nmcli: $(nm_wwan_states | tr '\n' ' ' | sed 's/ $//')"
+  if rc_healthy; then
+    say "recover:       would find this healthy and do nothing"
+  else
+    say "recover:       would act (modem not in a working state, or NetworkManager has the device unavailable or unmanaged)"
+  fi
+}
+
 cmd_status() {
   local devs dev drv mode timeouts journal wdm
   status_hook_lines
@@ -457,6 +476,7 @@ cmd_status() {
       say "mmcli -L:      no modems found"
     fi
   fi
+  status_health_lines
   journal=$(journalctl -b -u ModemManager --no-pager 2>&1 || true)
   if [[ $journal == *"insufficient permissions"* || $journal == *"not seeing messages"* || -z $journal ]]; then
     say "MM journal:    not readable here (try sudo, or join the systemd-journal group)"
@@ -521,11 +541,12 @@ nm_wwan_states() {
   done < <("$nmcli" -t -f DEVICE,TYPE,STATE device 2>/dev/null || true)
 }
 
-# True when NetworkManager shows a cdc-wdm device in any state but unavailable.
+# True when NetworkManager shows a cdc-wdm device in any state but unavailable or
+# unmanaged (a device NetworkManager has given up on is not usable either).
 nm_wwan_usable() {
   local dev state
   while read -r dev state; do
-    [ "$state" = unavailable ] || return 0
+    case $state in unavailable | unmanaged) ;; *) return 0 ;; esac
   done < <(nm_wwan_states)
   return 1
 }
@@ -536,18 +557,40 @@ mm_modem_indexes() {
   "$MMCLI" -L 2>/dev/null | sed -n 's|.*/Modem/\([0-9][0-9]*\).*|\1|p' || true
 }
 
-# The success test for every rung: a modem is listed AND NetworkManager has the
-# cdc-wdm device in a state other than unavailable.
+# Prints ModemManager's state word for modem index $1 (empty when unreadable).
+mm_modem_state() {
+  "$MMCLI" -m "$1" -K 2>/dev/null | sed -n 's/^modem.generic.state *: *//p' | head -n 1 || true
+}
+
+# True when a listed modem is in a working state. An unknown, failed or unreadable
+# state is not working, so the ladder acts; connected and registered modems are.
+mm_modem_ready() {
+  local idx st
+  while read -r idx; do
+    [ -n "$idx" ] || continue
+    st=$(mm_modem_state "$idx")
+    case $st in enabled | searching | registered | connecting | connected) return 0 ;; esac
+  done < <(mm_modem_indexes)
+  return 1
+}
+
+# The success test for every rung: a modem is listed and in a working state
+# (enabled, searching, registered, connecting or connected) AND NetworkManager
+# has the cdc-wdm device in a state other than unavailable or unmanaged.
 rc_healthy() {
-  mm_modem_listed && nm_wwan_usable
+  mm_modem_ready && nm_wwan_usable
 }
 
 # Prints what is observed right now, then returns the health result.
 rc_observe() {
-  local listed states
+  local listed states idx mstates=""
   if mm_modem_listed; then listed="mmcli -L lists a modem"; else listed="mmcli -L lists no modem"; fi
+  while read -r idx; do
+    [ -n "$idx" ] || continue
+    mstates+="modem $idx: $(mm_modem_state "$idx" | grep . || echo unreadable); "
+  done < <(mm_modem_indexes)
   states=$(nm_wwan_states | tr '\n' ' ')
-  say "    observed: $listed; nmcli: ${states:-no cdc-wdm device}"
+  say "    observed: $listed; ${mstates}nmcli: ${states:-no cdc-wdm device}"
   rc_healthy
 }
 
@@ -584,9 +627,27 @@ rc_rung1() {
   rc_observe
 }
 
+# Asks NetworkManager to manage and reconnect each cdc-wdm device it left
+# unmanaged, but only while a listed modem is in a working state. The device name
+# is checked before it reaches a command.
+rc_nm_manage() {
+  local dev state nmcli=${NMCLI:-nmcli}
+  while read -r dev state; do
+    [ "$state" = unmanaged ] || continue
+    [[ $dev =~ ^cdc-wdm[0-9]+$ ]] || continue
+    if ! mm_modem_ready; then
+      say "    $dev is unmanaged but no modem is in a working state yet; leaving it"
+      continue
+    fi
+    say "    $dev is unmanaged by NetworkManager: nmcli device set $dev managed yes, then nmcli device connect $dev"
+    "$nmcli" device set "$dev" managed yes 2>/dev/null || say "    nmcli device set $dev managed yes failed"
+    "$nmcli" device connect "$dev" 2>/dev/null || say "    nmcli device connect $dev failed"
+  done < <(nm_wwan_states)
+}
+
 rc_rung2() {
   local idx state any=false
-  say "rung 2: mmcli -m <n> --enable for a listed modem that is disabled"
+  say "rung 2: mmcli -m <n> --enable for a disabled modem; ask NetworkManager to manage an unmanaged cdc-wdm device"
   while read -r idx; do
     [ -n "$idx" ] || continue
     any=true
@@ -599,6 +660,7 @@ rc_rung2() {
     fi
   done < <(mm_modem_indexes)
   $any || say "    no modem is listed, nothing to enable"
+  rc_nm_manage
   rc_wait_healthy "${RECOVER_NM_WAIT:-5}" 2 >/dev/null || true
   rc_observe
 }
@@ -750,9 +812,11 @@ rc_rung5() {
 
 recover_dry_run() {
   say "dry run, nothing will be touched. recover would stop at the first rung that"
-  say "makes 'mmcli -L' list a modem and 'nmcli device' show cdc-wdm as not unavailable:"
+  say "makes 'mmcli -L' list a modem in state enabled, searching, registered, connecting or"
+  say "connected, and 'nmcli device' show cdc-wdm as neither unavailable nor unmanaged:"
   say "  1. nmcli radio wwan on"
-  say "  2. mmcli -m <n> --enable for a listed modem that is disabled"
+  say "  2. mmcli -m <n> --enable for a listed modem that is disabled, then nmcli device set <dev> managed yes"
+  say "     and nmcli device connect <dev> for a cdc-wdm device NetworkManager left unmanaged"
   say "  3. restart ModemManager, then wait (bounded) for the modem   [root]"
   say "  4. toggle authorized 0 then 1 on the $QUECTEL_VID:$RECOVER_PID USB device, found via sysfs   [root]"
   say "  4b. USB port power cycle (hub port disable/enable if the kernel exposes it, else driver unbind/bind)   [root]"
