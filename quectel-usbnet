@@ -617,9 +617,20 @@ rc_rung4() {
   while read -r d; do
     [ -n "$d" ] || continue
     any=true
+    if ! rc_is_target "$d"; then
+      say "    $(basename "$d"): no longer reports $QUECTEL_VID:$RECOVER_PID; not touching it"
+      continue
+    fi
     say "    $(basename "$d"): authorized 0, then 1"
     sysfs_write 0 "$d/authorized" || say "    could not write $d/authorized"
     rc_pause 2
+    # The authorize-again write follows the same rule as binding in rung 4b: it
+    # goes ahead if the device is gone or still ours (it only restores access),
+    # and is refused if a different device now holds the name.
+    if [ -e "$d" ] && ! rc_is_target "$d"; then
+      say "    $(basename "$d"): now a different device; not writing it"
+      continue
+    fi
     sysfs_write 1 "$d/authorized" || say "    could not write $d/authorized"
   done < <(recover_devices)
   if $any; then
