@@ -303,7 +303,6 @@ scenario none
 RECOVER_MM_WAIT=2 run_recover
 expect_eq "bounded waits: a modem that never comes back ends in exit 1" "$code" 1
 
-
 # --- rung 4b: USB port power cycle, found by VID:PID through sysfs -------------
 export USB_DRIVERS="$tmp/usbdrivers"
 mkdir -p "$USB_DRIVERS/usb"

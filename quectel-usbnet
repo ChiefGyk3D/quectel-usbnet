@@ -384,8 +384,8 @@ status_hook_lines() {
       say "               old hook: it does not pass --from-hook; run: sudo quectel-usbnet install-resume-hook"
     fi
     if [ -f "$copy" ] && [ ! -L "$copy" ]; then
-      root_safe "$copy" f && root_safe "$LIBEXEC_DIR" d \
-        || say "               copy $copy is NOT root-owned and root-only-writable; the hook will refuse it"
+      root_safe "$copy" f && root_safe "$LIBEXEC_DIR" d ||
+        say "               copy $copy is NOT root-owned and root-only-writable; the hook will refuse it"
       theirs=$(file_sha256 "$copy" || true)
       if [ -z "$mine" ] || [ -z "$theirs" ]; then
         say "               copy:  checksum could not be computed (sha256sum missing or unreadable)"
