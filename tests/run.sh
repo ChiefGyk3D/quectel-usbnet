@@ -189,6 +189,8 @@ reexec_root() { echo "REEXEC $*"; }
 sysfs_write() {
   echo "sysfs_write $1 $2" >>"$STUB_LOG"
   [ "$1" = 1 ] && [ "$(cat "$STATE/fixed_by" 2>/dev/null)" = authorized ] && touch "$STATE/healthy"
+  [ "$1" = 0 ] && [[ $2 == */disable ]] && [ "$(cat "$STATE/fixed_by" 2>/dev/null)" = portpower ] && touch "$STATE/healthy"
+  [[ $2 == */bind ]] && [[ $2 != */unbind ]] && [ "$(cat "$STATE/fixed_by" 2>/dev/null)" = rebind ] && touch "$STATE/healthy"
   return 0
 }
 at_cmd() {
@@ -301,6 +303,82 @@ scenario none
 RECOVER_MM_WAIT=2 run_recover
 expect_eq "bounded waits: a modem that never comes back ends in exit 1" "$code" 1
 
+
+# --- rung 4b: USB port power cycle, found by VID:PID through sysfs -------------
+export USB_DRIVERS="$tmp/usbdrivers"
+mkdir -p "$USB_DRIVERS/usb"
+# A hub port with a power control: the modem is 7-2, so root hub usb7, port 2.
+mkdir -p "$USB_SYSFS/usb7/usb7:1.0/usb7-port2"
+echo 0 >"$USB_SYSFS/usb7/usb7:1.0/usb7-port2/disable"
+scenario portpower
+run_recover
+expect_eq "rung 4b (hub port disable/enable) heals: exit 0" "$code" 0
+expect_eq "rung 4b cycles the port of the 2c7c:0620 device only, after rung 4" \
+  "$(grep '^sysfs_write' "$STUB_LOG" | tr '\n' ';')" \
+  "sysfs_write 0 $USB_SYSFS/7-2/authorized;sysfs_write 1 $USB_SYSFS/7-2/authorized;sysfs_write 1 $USB_SYSFS/usb7/usb7:1.0/usb7-port2/disable;sysfs_write 0 $USB_SYSFS/usb7/usb7:1.0/usb7-port2/disable;"
+expect_not_called "rung 4b stops the ladder before the AT reset" "at_cmd"
+# No per-port power: fall back to unbinding and binding the device's driver.
+rm -rf "$USB_SYSFS/usb7"
+ln -s "$USB_DRIVERS/usb" "$USB_SYSFS/7-2/driver"
+scenario rebind
+run_recover
+expect_eq "rung 4b (driver unbind/bind) heals: exit 0" "$code" 0
+expect_contains "rung 4b says it has no per-port power here" "$out" "no per-port power control"
+expect_eq "rung 4b unbinds then binds the device by name" \
+  "$(grep -E '^sysfs_write 7-2 ' "$STUB_LOG" | tr '\n' ';')" \
+  "sysfs_write 7-2 $USB_DRIVERS/usb/unbind;sysfs_write 7-2 $USB_DRIVERS/usb/bind;"
+# Neither: say so, do nothing, and the ladder goes on.
+rm -f "$USB_SYSFS/7-2/driver"
+scenario none
+run_recover --from 4
+expect_contains "rung 4b with no port power and no driver says it did nothing" "$out" "nothing was power cycled"
+expect_eq "rung 4b with no way to cycle writes nothing but the rung 4 toggle" \
+  "$(grep -c '^sysfs_write' "$STUB_LOG")" 2
+
+# --- rung 5 and the hook: no terminal needed with --from-hook ------------------
+scenario cfun
+run_recover --from-hook </dev/null
+expect_eq "hook mode reaches rung 5 without a terminal or --yes: exit 0" "$code" 0
+expect_called "hook mode sends AT+CFUN=1,1" "at_cmd AT+CFUN=1,1"
+expect_contains "hook mode logs each step" "$out" "hook: step"
+expect_contains "hook mode logs the rung that healed it" "$out" "hook: healthy after rung 5"
+scenario cfun
+run_recover </dev/null
+expect_eq "a manual run with no terminal and no --yes does not heal at rung 5" "$code" 1
+expect_not_called "a manual run with no terminal and no --yes does not send AT+CFUN" "at_cmd AT+CFUN"
+scenario restart
+run_recover --from-hook </dev/null
+expect_eq "hook mode stops at the first rung that heals: exit 0" "$code" 0
+expect_not_called "hook mode does not climb past a healing rung" "sysfs_write"
+expect_not_called "hook mode does not reset the modem when a lower rung heals" "at_cmd"
+scenario none listed
+TEST_ROOT=no run_recover --from-hook
+expect_contains "hook mode without root re-executes with the hook flag" "$out" "REEXEC recover --from-hook"
+# Bounded retry: the cap and the deadline stop the climb.
+scenario none
+RECOVER_HOOK_ITER=2 run_recover --from-hook </dev/null
+expect_eq "hook retry cap: a modem that never comes back ends in exit 1" "$code" 1
+expect_called "hook retry cap: rung 1 ran" "nmcli radio wwan on"
+expect_not_called "hook retry cap: rung 3 did not run past the cap of 2" "restart ModemManager"
+expect_not_called "hook retry cap: the AT reset did not run past the cap" "at_cmd"
+expect_contains "hook retry cap: says it stopped" "$out" "rung cap 2 reached"
+scenario none
+RECOVER_HOOK_DEADLINE=0 run_recover --from-hook </dev/null
+expect_eq "hook deadline: no rung starts after the deadline" "$code" 1
+expect_not_called "hook deadline: nothing ran" "nmcli radio"
+# A late enumeration: the modem shows up during the wait after a rung.
+cat >"$stubdir/latesleep" <<'LS'
+#!/usr/bin/env bash
+[ "$1" = 77 ] && touch "$STATE/healthy"
+exit 0
+LS
+chmod +x "$stubdir/latesleep"
+scenario none
+RECOVER_SLEEP="$stubdir/latesleep" RECOVER_HOOK_GAP=77 run_recover --from-hook </dev/null
+expect_eq "hook retry: a modem that enumerates late is found by the re-check" "$code" 0
+expect_contains "hook retry: says it was a late enumeration" "$out" "late enumeration"
+expect_not_called "hook retry: the late modem stops the climb before rung 2" "mmcli -m 22 --enable"
+
 # --- install-resume-hook: opt-in only, and never a user-writable path ---------
 # The hook runs as root after every resume. It must point at a root-owned copy
 # of the tool, never at the source tree or anything under $HOME. The tests stand
@@ -364,6 +442,7 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 expect_contains "the hook runs recover after resume" "$(cat "$HOOK_LOG")" "hook ran: recover"
+expect_contains "the hook tells recover it is the hook" "$(cat "$HOOK_LOG")" "hook ran: recover --from-hook"
 
 # The hook refuses a copy that something else could have edited.
 : >"$HOOK_LOG"
@@ -459,6 +538,29 @@ expect_eq "install without root wrote nothing yet" "$(installed_files)" ""
 # the hook, so a real copy of this script is installed for these checks.
 cmd_install_resume_hook --tool "$TOOL" >/dev/null
 if [ -e "$hook" ] && [ -e "$copy" ]; then ok "install with the real script writes both files"; else fail "install with the real script writes both files"; fi
+# status: is the hook installed, does the copy match this script, is PATH current.
+mkdir -p "$tmp/pathok" "$tmp/pathold"
+cp "$TOOL" "$tmp/pathok/quectel-usbnet"
+echo "# an older build" >"$tmp/pathold/quectel-usbnet"
+chmod +x "$tmp/pathok/quectel-usbnet" "$tmp/pathold/quectel-usbnet"
+out=$(PATH="$tmp/pathok:$PATH" status_hook_lines 2>&1)
+expect_contains "status: hook installed" "$out" "resume hook:   installed"
+expect_contains "status: the copy matches by checksum" "$out" "matches this script"
+expect_contains "status: tool on PATH is current" "$out" "is current"
+out=$(PATH="$tmp/pathold:$PATH" status_hook_lines 2>&1)
+expect_contains "status: an older tool on PATH is flagged" "$out" "NOT this script"
+echo "# changed" >>"$copy"
+out=$(status_hook_lines 2>&1)
+expect_contains "status: a changed copy is flagged" "$out" "DIFFERS"
+cmd_install_resume_hook --tool "$TOOL" >/dev/null
+chmod 0775 "$copy"
+out=$(status_hook_lines 2>&1)
+expect_contains "status: a group-writable copy is flagged" "$out" "NOT root-owned"
+chmod 0755 "$copy"
+cmd_uninstall_resume_hook >/dev/null
+out=$(status_hook_lines 2>&1)
+expect_contains "status: hook not installed" "$out" "not installed"
+cmd_install_resume_hook --tool "$TOOL" >/dev/null
 cmd_uninstall_resume_hook >/dev/null
 expect_eq "uninstall removes the hook and the copy" "$(installed_files)" ""
 set +e
@@ -474,7 +576,7 @@ rm -f "$hook" "$copy"
 out=$(TEST_ROOT=no cmd_uninstall_resume_hook 2>&1)
 expect_contains "uninstall without root re-executes through a privilege helper" "$out" "REEXEC"
 
-unset NMCLI MMCLI SYSTEMCTL USB_SYSFS RECOVER_SLEEP RECOVER_MM_WAIT RECOVER_NM_WAIT SLEEP_HOOK_DIR LIBEXEC_DIR
+unset NMCLI MMCLI SYSTEMCTL USB_DRIVERS USB_SYSFS RECOVER_SLEEP RECOVER_MM_WAIT RECOVER_NM_WAIT SLEEP_HOOK_DIR LIBEXEC_DIR
 unset -f is_root reexec_root sysfs_write at_cmd find_at_port
 # Put the real implementations back for the command-line checks below.
 # shellcheck source=quectel-usbnet
