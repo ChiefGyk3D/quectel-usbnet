@@ -406,6 +406,46 @@ expect_eq "rung 4b binds again when the device is gone" \
 eval "$saved_sysfs_write"
 mkfake_modem
 
+# --- rung 4 guards: the authorized writes are not filtered out -----------------
+authorized_writes() { grep -E '^sysfs_write .*/authorized$' "$STUB_LOG" | tr '\n' ';' || true; }
+rung4_saved_rd=$(declare -f recover_devices)
+rung4_saved_sw=$(declare -f sysfs_write)
+# identity changed after discovery, before the first write
+recover_devices() {
+  echo 0125 >"$USB_SYSFS/7-2/idProduct"
+  echo "$USB_SYSFS/7-2"
+}
+scenario none
+run_recover --from 4 </dev/null
+expect_eq "rung 4 writes no authorized value when the identity changed after discovery" "$(authorized_writes)" ""
+expect_contains "rung 4 says the device no longer matches" "$out" "no longer reports"
+eval "$rung4_saved_rd"
+echo 0620 >"$USB_SYSFS/7-2/idProduct"
+# identity changed between the 0 and the 1 write
+sysfs_write() {
+  echo "sysfs_write $1 $2" >>"$STUB_LOG"
+  [[ $2 == */authorized && $1 == 0 ]] && echo 0125 >"$USB_SYSFS/7-2/idProduct"
+  return 0
+}
+scenario none
+run_recover --from 4 </dev/null
+expect_eq "rung 4 does not write authorized 1 to a replacement device" \
+  "$(authorized_writes)" "sysfs_write 0 $USB_SYSFS/7-2/authorized;"
+expect_contains "rung 4 says it is a different device" "$out" "different device"
+# gone between the writes: authorize again is still written
+sysfs_write() {
+  echo "sysfs_write $1 $2" >>"$STUB_LOG"
+  [[ $2 == */authorized && $1 == 0 ]] && rm -rf "$USB_SYSFS/7-2"
+  return 0
+}
+echo 0620 >"$USB_SYSFS/7-2/idProduct"
+scenario none
+run_recover --from 4 </dev/null
+expect_eq "rung 4 still authorizes again when the device is gone" \
+  "$(authorized_writes)" "sysfs_write 0 $USB_SYSFS/7-2/authorized;sysfs_write 1 $USB_SYSFS/7-2/authorized;"
+eval "$rung4_saved_sw"
+mkfake_modem
+
 # --- rung 5 and the hook: no terminal needed with --from-hook ------------------
 scenario cfun
 run_recover --from-hook </dev/null
