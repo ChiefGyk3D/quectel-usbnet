@@ -346,12 +346,12 @@ mkfake_modem() {
 rung4b_writes() { grep -E '^sysfs_write .*(/disable|/unbind|/bind)$' "$STUB_LOG" | tr '\n' ';' || true; }
 mkdir -p "$USB_SYSFS/usb7/usb7:1.0/usb7-port2"
 # a symlinked disable control is refused (not followed)
-echo 0 >"$tmp/elsewhere"
-ln -s "$tmp/elsewhere" "$USB_SYSFS/usb7/usb7:1.0/usb7-port2/disable"
+echo 0 >"$tmp/symlink-target"
+ln -s "$tmp/symlink-target" "$USB_SYSFS/usb7/usb7:1.0/usb7-port2/disable"
 scenario none
 run_recover --from 4 </dev/null
 expect_eq "rung 4b refuses a symlinked disable control" "$(rung4b_writes)" ""
-expect_eq "rung 4b leaves the symlink target alone" "$(cat "$tmp/elsewhere")" 0
+expect_eq "rung 4b leaves the symlink target alone" "$(cat "$tmp/symlink-target")" 0
 rm -rf "$USB_SYSFS/usb7"
 # bad driver names are refused
 for badtarget in "$tmp/drv/bad name" "$tmp/drv/.." 'a;b' "$tmp/drv/x\$y" "$tmp/drv/-x y"; do
@@ -588,7 +588,7 @@ chmod 0644 "$LOCK_FILE"
 sleep 0.5
 expect_eq "a world-readable lock file is refused" "$(grep -c 'recover started' "$HOOK_LOG")" 0
 rm -f "$LOCK_FILE"
-ln -s "$tmp/elsewhere" "$LOCK_FILE"
+ln -s "$tmp/symlink-target" "$LOCK_FILE"
 "$hook" post suspend
 sleep 0.5
 expect_eq "a symlinked lock file is refused" "$(grep -c 'recover started' "$HOOK_LOG")" 0
