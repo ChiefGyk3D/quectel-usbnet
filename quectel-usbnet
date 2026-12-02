@@ -968,15 +968,16 @@ cmd_recover() {
 # The hook runs as root after every resume, so it must run only a root-owned
 # copy of this tool and refuse to run it if anything could have edited it.
 # The owner is baked in at install time; the hook reads nothing from its environment
-# except the optional logger and delay used by the tests.
+# except the optional runner, logger and delay used by the tests.
 hook_text() {
   local tool=$1
   cat <<EOF
 #!/bin/sh
 $HOOK_MARK
 # systemd runs this with "pre|post" and "suspend|hibernate|..." on every sleep.
-# After resume it runs recover in the background (so it never delays the resume)
-# with a 300 second limit, output to the journal (tag quectel-usbnet). It passes
+# After resume it starts a transient systemd unit, outside the sleep service cgroup,
+# so recovery survives that service exiting and does not delay resume. It has a
+# 300 second limit and logs to the journal (tag quectel-usbnet). It passes
 # --from-hook: after a resume no cellular session exists to protect. Remove the file to turn it off.
 tool="$tool"
 lock="$LOCK_FILE"
@@ -993,19 +994,24 @@ case "\$1" in
       echo "refusing to run: flock is missing or \$lock is not a private root-owned file in a root-owned directory" | log
       exit 0
     fi
-    # One recovery at a time. The lock is held by the whole background run (the
-    # tool and the logger inherit descriptor 9), and the kernel drops it when
-    # they exit, so a crash cannot leave it stuck.
-    (
-      sleep "\${QUECTEL_RESUME_DELAY:-5}"
+    runner="\${QUECTEL_RESUME_RUN:-/usr/bin/systemd-run}"
+    if [ ! -x "\$runner" ]; then
+      echo "refusing to run: systemd-run is missing" | log
+      exit 0
+    fi
+    # Pass values as positional parameters, not shell source.
+    if ! "\$runner" --no-block --collect --quiet --unit=quectel-usbnet-resume --property=RuntimeMaxSec=330 -- /bin/sh -c '
+      sleep "\$1"
       umask 077
-      exec 9>>"\$lock"
+      exec 9>>"\$2"
       if ! flock -n 9; then
-        echo "recovery already running; this resume does nothing" | log
+        echo "recovery already running; this resume does nothing" | \$4
         exit 0
       fi
-      timeout 300 "\$tool" recover --from-hook 2>&1 | log
-    ) >/dev/null 2>&1 &
+      timeout 300 "\$3" recover --from-hook 2>&1 | \$4
+    ' quectel-usbnet-resume "\${QUECTEL_RESUME_DELAY:-5}" "\$lock" "\$tool" "\${QUECTEL_RESUME_LOGGER:-logger -t quectel-usbnet}"; then
+      echo "could not start the recovery unit (systemd-run failed; an earlier recovery may still be running)" | log
+    fi
     ;;
 esac
 exit 0
