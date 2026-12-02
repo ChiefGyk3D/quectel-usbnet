@@ -644,10 +644,19 @@ expect_eq "no other command installs a hook or a copy" \
 hooktool="$tmp/hooktool"
 cat >"$hooktool" <<'HT'
 #!/usr/bin/env bash
-echo "hook ran: $*" >>"$HOOK_LOG"
+echo "hook ran: $*" | tee -a "$HOOK_LOG"
 HT
 chmod +x "$hooktool"
 export HOOK_LOG="$tmp/hook.log" QUECTEL_RESUME_DELAY=0 QUECTEL_RESUME_LOGGER=cat
+export RUN_ARGS="$tmp/run-args" QUECTEL_RESUME_RUN="$tmp/systemd-run"
+cat >"$QUECTEL_RESUME_RUN" <<'RUN'
+#!/bin/sh
+printf '%s\n' "$@" >"$RUN_ARGS"
+while [ "$1" != -- ]; do shift; done
+shift
+"$@"
+RUN
+chmod +x "$QUECTEL_RESUME_RUN"
 : >"$HOOK_LOG"
 cmd_install_resume_hook --tool "$hooktool" >/dev/null
 hook="$SLEEP_HOOK_DIR/quectel-usbnet-recover"
@@ -666,19 +675,33 @@ for bad in "$hooktool" "$HOME" "$HERE" "$TOOL"; do
   fi
 done
 expect_contains "the hook is time limited" "$hook_text" "timeout"
-expect_contains "the hook runs in the background" "$hook_text" "&"
+if printf '%s\n' "$hook_text" | grep -Eq '(^|[[:space:]])&[[:space:]]*$'; then fail "the hook has no bare background operator"; else ok "the hook has no bare background operator"; fi
 
 "$hook" pre suspend
 sleep 0.5
 expect_eq "the hook does nothing before suspend" "$(cat "$HOOK_LOG")" ""
-"$hook" post suspend
+hook_output=$("$hook" post suspend)
+expect_contains "recovery output reaches the logger" "$hook_output" "hook ran: recover --from-hook"
 for _ in $(seq 1 50); do
   [ -s "$HOOK_LOG" ] && break
   sleep 0.1
 done
 expect_contains "the hook runs recover after resume" "$(cat "$HOOK_LOG")" "hook ran: recover"
+expect_contains "runner uses no-block" "$(cat "$RUN_ARGS")" "--no-block"
+expect_contains "runner collects the unit" "$(cat "$RUN_ARGS")" "--collect"
+expect_contains "runner uses the fixed unit" "$(cat "$RUN_ARGS")" "--unit=quectel-usbnet-resume"
 expect_contains "the hook tells recover it is the hook" "$(cat "$HOOK_LOG")" "hook ran: recover --from-hook"
-
+: >"$HOOK_LOG"
+out=$(QUECTEL_RESUME_RUN="$tmp/missing-runner" "$hook" post suspend 2>&1)
+expect_contains "missing runner is refused" "$out" "refusing to run: systemd-run is missing"
+expect_eq "missing runner does not recover" "$(cat "$HOOK_LOG")" ""
+cat >"$tmp/fail-runner" <<'RUN'
+#!/bin/sh
+exit 1
+RUN
+chmod +x "$tmp/fail-runner"
+out=$(QUECTEL_RESUME_RUN="$tmp/fail-runner" "$hook" post suspend 2>&1)
+expect_contains "runner failure is logged" "$out" "recovery already running; this resume does nothing"
 # Wait (bounded) until nothing holds the hook's lock.
 wait_lock_free() {
   local i
@@ -711,7 +734,12 @@ rm -f "$RELEASE" "$JOURNAL"
 cmd_install_resume_hook --tool "$blocktool" >/dev/null
 saved_logger=$QUECTEL_RESUME_LOGGER
 export QUECTEL_RESUME_LOGGER="tee -a $JOURNAL"
-"$hook" post suspend
+"$hook" post suspend &
+hook_pid=$!
+for _ in $(seq 1 50); do
+  grep -q "recover started" "$HOOK_LOG" && break
+  sleep 0.1
+done
 "$hook" post suspend
 for _ in $(seq 1 50); do
   [ -s "$JOURNAL" ] && break
@@ -726,19 +754,22 @@ code=$?
 set -e
 expect_eq "the lock is still held while the background recovery runs, after the hook returned" "$code" 1
 touch "$RELEASE"
+wait "$hook_pid"
 for _ in $(seq 1 50); do
   grep -q 'recover finished' "$HOOK_LOG" && break
   sleep 0.1
 done
 if wait_lock_free; then ok "the lock is released when the recovery ends"; else fail "the lock is released when the recovery ends"; fi
 rm -f "$RELEASE"
-"$hook" post suspend
+"$hook" post suspend &
+hook_pid=$!
 for _ in $(seq 1 50); do
   [ "$(grep -c 'recover started' "$HOOK_LOG")" -ge 2 ] && break
   sleep 0.1
 done
 expect_eq "a later resume runs again once the lock is free" "$(grep -c 'recover started' "$HOOK_LOG")" 2
 touch "$RELEASE"
+wait "$hook_pid"
 wait_lock_free || true
 # A lock file others can open, or a symlinked one, is refused.
 rm -f "$LOCK_FILE"
