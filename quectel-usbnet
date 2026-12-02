@@ -1010,7 +1010,7 @@ case "\$1" in
       fi
       timeout 300 "\$3" recover --from-hook 2>&1 | \$4
     ' quectel-usbnet-resume "\${QUECTEL_RESUME_DELAY:-5}" "\$lock" "\$tool" "\${QUECTEL_RESUME_LOGGER:-logger -t quectel-usbnet}"; then
-      echo "recovery already running; this resume does nothing" | log
+      echo "could not start the recovery unit (systemd-run failed; an earlier recovery may still be running)" | log
     fi
     ;;
 esac

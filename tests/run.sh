@@ -701,7 +701,7 @@ exit 1
 RUN
 chmod +x "$tmp/fail-runner"
 out=$(QUECTEL_RESUME_RUN="$tmp/fail-runner" "$hook" post suspend 2>&1)
-expect_contains "runner failure is logged" "$out" "recovery already running; this resume does nothing"
+expect_contains "runner failure is logged as a start failure" "$out" "could not start the recovery unit"
 # Wait (bounded) until nothing holds the hook's lock.
 wait_lock_free() {
   local i
