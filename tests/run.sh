@@ -43,8 +43,13 @@ expect_contains() {
 source "$TOOL"
 
 # Privileged initialization is callable in this unprivileged test process.
-secure_result=$(export MMCLI=/tmp/unsafe USB_SYSFS=/tmp/unsafe RECOVER_SLEEP=/tmp/unsafe; secure_environment; printf '%s|%s|%s' "$MMCLI" "${USB_SYSFS-unset}" "${RECOVER_SLEEP-unset}")
-expect_eq "privileged environment ignores command and path overrides" "$secure_result" '/usr/bin/mmcli|unset|unset'
+secure_result=$(export MMCLI=/tmp/unsafe USB_SYSFS=/tmp/unsafe RECOVER_SLEEP=/tmp/unsafe XDG_RUNTIME_DIR=/tmp/unsafe; secure_environment; printf '%s|%s|%s|%s' "$MMCLI" "${USB_SYSFS-unset}" "${RECOVER_SLEEP-unset}" "$XDG_RUNTIME_DIR")
+expect_eq "privileged environment ignores command and path overrides" "$secure_result" '/usr/bin/mmcli|unset|/usr/bin/sleep|/run/user/0'
+
+root_result=$(MMCLI=/tmp/unsafe bash -c 'source <(sed "s/\[ \"\$EUID\" -eq 0 \]/[ 0 -eq 0 ]/" "$1"); printf "%s" "$MMCLI"' _ "$TOOL")
+expect_eq "root entry ignores command overrides" "$root_result" '/usr/bin/mmcli'
+entry_result=$(MMCLI=/tmp/unsafe USB_SYSFS=/tmp/unsafe bash -c 'source "$1" recover --from-hook; printf "%s|%s" "$MMCLI" "$USB_SYSFS"' _ "$TOOL")
+expect_eq "hook entry ignores command and root overrides" "$entry_result" '/usr/bin/mmcli|/sys/bus/usb/devices'
 
 # --- mode mapping -----------------------------------------------------------
 expect_eq "qmi maps to 0" "$(mode_to_value qmi)" 0
@@ -651,16 +656,26 @@ cat >"$hooktool" <<'HT'
 echo "hook ran: $*" | tee -a "$HOOK_LOG"
 HT
 chmod +x "$hooktool"
-export HOOK_LOG="$tmp/hook.log" QUECTEL_RESUME_DELAY=0 QUECTEL_RESUME_LOGGER=cat
-export RUN_ARGS="$tmp/run-args" QUECTEL_RESUME_RUN="$tmp/systemd-run"
-cat >"$QUECTEL_RESUME_RUN" <<'RUN'
+export HOOK_LOG="$tmp/hook.log" RUN_ARGS="$tmp/run-args"
+cat >"$tmp/systemd-run" <<'RUN'
 #!/bin/sh
 printf '%s\n' "$@" >"$RUN_ARGS"
 while [ "$1" != -- ]; do shift; done
 shift
 "$@"
 RUN
-chmod +x "$QUECTEL_RESUME_RUN"
+chmod +x "$tmp/systemd-run"
+cat >"$tmp/logger" <<'LOGGER'
+#!/bin/sh
+tee -a "${JOURNAL:-/dev/null}"
+LOGGER
+chmod +x "$tmp/logger"
+prepare_test_hook() {
+  sed -e "s|/usr/bin/systemd-run|$tmp/systemd-run|g" \
+      -e "s|/usr/bin/logger|$tmp/logger|g" \
+      -e 's/ quectel-usbnet-resume 5 / quectel-usbnet-resume 0 /' "$hook" >"$tmp/test-hook"
+  chmod +x "$tmp/test-hook"
+}
 : >"$HOOK_LOG"
 cmd_install_resume_hook --tool "$hooktool" >/dev/null
 hook="$SLEEP_HOOK_DIR/quectel-usbnet-recover"
@@ -670,6 +685,7 @@ if [ -x "$copy" ]; then ok "install writes an executable copy of the tool"; else
 expect_eq "the copy is mode 0755" "$(stat -c %a "$copy")" 755
 expect_eq "the copy is the given source" "$(cat "$copy")" "$(cat "$hooktool")"
 hook_text=$(cat "$hook")
+if [[ $hook_text == *QUECTEL_RESUME_* ]]; then fail "generated hook has no resume environment overrides"; else ok "generated hook has no resume environment overrides"; fi
 expect_contains "the hook runs only the root-owned copy" "$hook_text" "tool=\"$copy\""
 for bad in "$hooktool" "$HOME" "$HERE" "$TOOL"; do
   if [[ $hook_text == *"$bad"* ]]; then
@@ -681,10 +697,11 @@ done
 expect_contains "the hook is time limited" "$hook_text" "timeout"
 if printf '%s\n' "$hook_text" | grep -Eq '(^|[[:space:]])&[[:space:]]*$'; then fail "the hook has no bare background operator"; else ok "the hook has no bare background operator"; fi
 
-"$hook" pre suspend
+prepare_test_hook
+"$tmp/test-hook" pre suspend
 sleep 0.5
 expect_eq "the hook does nothing before suspend" "$(cat "$HOOK_LOG")" ""
-hook_output=$("$hook" post suspend)
+hook_output=$("$tmp/test-hook" post suspend)
 expect_contains "recovery output reaches the logger" "$hook_output" "hook ran: recover --from-hook"
 for _ in $(seq 1 50); do
   [ -s "$HOOK_LOG" ] && break
@@ -696,7 +713,8 @@ expect_contains "runner collects the unit" "$(cat "$RUN_ARGS")" "--collect"
 expect_contains "runner uses the fixed unit" "$(cat "$RUN_ARGS")" "--unit=quectel-usbnet-resume"
 expect_contains "the hook tells recover it is the hook" "$(cat "$HOOK_LOG")" "hook ran: recover --from-hook"
 : >"$HOOK_LOG"
-out=$(QUECTEL_RESUME_RUN="$tmp/missing-runner" "$hook" post suspend 2>&1)
+sed "s|$tmp/systemd-run|$tmp/missing-runner|" "$tmp/test-hook" >"$tmp/missing-hook"
+out=$(sh "$tmp/missing-hook" post suspend 2>&1)
 expect_contains "missing runner is refused" "$out" "refusing to run: systemd-run is missing"
 expect_eq "missing runner does not recover" "$(cat "$HOOK_LOG")" ""
 cat >"$tmp/fail-runner" <<'RUN'
@@ -704,7 +722,8 @@ cat >"$tmp/fail-runner" <<'RUN'
 exit 1
 RUN
 chmod +x "$tmp/fail-runner"
-out=$(QUECTEL_RESUME_RUN="$tmp/fail-runner" "$hook" post suspend 2>&1)
+sed "s|$tmp/systemd-run|$tmp/fail-runner|" "$tmp/test-hook" >"$tmp/fail-hook"
+out=$(sh "$tmp/fail-hook" post suspend 2>&1)
 expect_contains "runner failure is logged as a start failure" "$out" "could not start the recovery unit"
 # Wait (bounded) until nothing holds the hook's lock.
 wait_lock_free() {
@@ -736,15 +755,14 @@ export RELEASE="$tmp/release" JOURNAL="$tmp/journal"
 rm -f "$RELEASE" "$JOURNAL"
 : >"$HOOK_LOG"
 cmd_install_resume_hook --tool "$blocktool" >/dev/null
-saved_logger=$QUECTEL_RESUME_LOGGER
-export QUECTEL_RESUME_LOGGER="tee -a $JOURNAL"
-"$hook" post suspend &
+prepare_test_hook
+"$tmp/test-hook" post suspend &
 hook_pid=$!
 for _ in $(seq 1 50); do
   grep -q "recover started" "$HOOK_LOG" && break
   sleep 0.1
 done
-"$hook" post suspend
+"$tmp/test-hook" post suspend
 for _ in $(seq 1 50); do
   [ -s "$JOURNAL" ] && break
   sleep 0.1
@@ -765,7 +783,7 @@ for _ in $(seq 1 50); do
 done
 if wait_lock_free; then ok "the lock is released when the recovery ends"; else fail "the lock is released when the recovery ends"; fi
 rm -f "$RELEASE"
-"$hook" post suspend &
+"$tmp/test-hook" post suspend &
 hook_pid=$!
 for _ in $(seq 1 50); do
   [ "$(grep -c 'recover started' "$HOOK_LOG")" -ge 2 ] && break
@@ -780,51 +798,51 @@ rm -f "$LOCK_FILE"
 : >"$LOCK_FILE"
 chmod 0644 "$LOCK_FILE"
 : >"$HOOK_LOG"
-"$hook" post suspend
+"$tmp/test-hook" post suspend
 sleep 0.5
 expect_eq "a world-readable lock file is refused" "$(grep -c 'recover started' "$HOOK_LOG")" 0
 rm -f "$LOCK_FILE"
 ln -s "$tmp/symlink-target" "$LOCK_FILE"
-"$hook" post suspend
+"$tmp/test-hook" post suspend
 sleep 0.5
 expect_eq "a symlinked lock file is refused" "$(grep -c 'recover started' "$HOOK_LOG")" 0
 rm -f "$LOCK_FILE"
 ln -s "$tmp/nonexistent-target" "$LOCK_FILE"
-"$hook" post suspend
+"$tmp/test-hook" post suspend
 sleep 0.5
 expect_eq "a dangling symlinked lock file is refused" "$(grep -c 'recover started' "$HOOK_LOG")" 0
 if [ -e "$tmp/nonexistent-target" ]; then fail "the lock path was not followed to create a file"; else ok "the lock path was not followed to create a file"; fi
 rm -f "$LOCK_FILE" "$tmp/nonexistent-target"
-export QUECTEL_RESUME_LOGGER=$saved_logger
 rm -f "$RELEASE"
 cmd_install_resume_hook --tool "$hooktool" >/dev/null
+prepare_test_hook
 
 # The hook refuses a copy that something else could have edited.
 : >"$HOOK_LOG"
 chmod 775 "$copy"
-"$hook" post suspend
+"$tmp/test-hook" post suspend
 sleep 0.5
 expect_eq "the hook refuses a group-writable copy" "$(cat "$HOOK_LOG")" ""
 chmod 757 "$copy"
-"$hook" post suspend
+"$tmp/test-hook" post suspend
 sleep 0.5
 expect_eq "the hook refuses an other-writable copy" "$(cat "$HOOK_LOG")" ""
 chmod 755 "$copy"
 chmod 777 "$LIBEXEC_DIR"
-"$hook" post suspend
+"$tmp/test-hook" post suspend
 sleep 0.5
 expect_eq "the hook refuses a copy in a writable directory" "$(cat "$HOOK_LOG")" ""
 chmod 755 "$LIBEXEC_DIR"
 mv "$copy" "$copy.real"
 ln -s "$copy.real" "$copy"
-"$hook" post suspend
+"$tmp/test-hook" post suspend
 sleep 0.5
 expect_eq "the hook refuses a symlinked copy" "$(cat "$HOOK_LOG")" ""
 rm -f "$copy"
 mv "$copy.real" "$copy"
 # the stand-in owner is the current user; a different owner is refused too
-sed -i "s/-user $ROOT_UID /-user 99999 /" "$hook"
-"$hook" post suspend
+sed -i "s/-user $ROOT_UID /-user 99999 /" "$tmp/test-hook"
+"$tmp/test-hook" post suspend
 sleep 0.5
 expect_eq "the hook refuses a copy with the wrong owner" "$(cat "$HOOK_LOG")" ""
 
@@ -834,8 +852,9 @@ cat >"$hooktool" <<'HT'
 echo "hook ran v2: $*" >>"$HOOK_LOG"
 HT
 cmd_install_resume_hook --tool "$hooktool" >/dev/null
+prepare_test_hook
 expect_contains "re-running install updates the copy" "$(cat "$copy")" "v2"
-"$hook" post suspend
+"$tmp/test-hook" post suspend
 for _ in $(seq 1 50); do
   [ -s "$HOOK_LOG" ] && break
   sleep 0.1

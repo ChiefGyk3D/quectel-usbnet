@@ -41,11 +41,17 @@ secure_environment() {
     esac
   done < <(compgen -e)
   PATH=/usr/sbin:/usr/bin:/sbin:/bin
-  export PATH
+  HOME=/root
+  XDG_RUNTIME_DIR=/run/user/0
+  XDG_STATE_HOME=/root/.local/state
+  XDG_CONFIG_HOME=/root/.config
+  TMPDIR=/tmp
+  export PATH HOME XDG_RUNTIME_DIR XDG_STATE_HOME XDG_CONFIG_HOME TMPDIR
   MMCLI=/usr/bin/mmcli
   NMCLI=/usr/bin/nmcli
   SYSTEMCTL=/usr/bin/systemctl
-  export MMCLI NMCLI SYSTEMCTL
+  RECOVER_SLEEP=/usr/bin/sleep
+  export MMCLI NMCLI SYSTEMCTL RECOVER_SLEEP
 }
 
 if [ "$EUID" -eq 0 ] || { [ "${1:-}" = recover ] && [[ " ${*} " == *' --from-hook '* ]]; }; then
@@ -992,21 +998,22 @@ cmd_recover() {
 
 # The hook runs as root after every resume, so it must run only a root-owned
 # copy of this tool and refuse to run it if anything could have edited it.
-# The owner is baked in at install time; the hook reads nothing from its environment
-# except the optional runner, logger and delay used by the tests.
+# The owner is baked in at install time; commands and timing are fixed.
 hook_text() {
   local tool=$1
   cat <<EOF
 #!/bin/sh
 $HOOK_MARK
 # systemd runs this with "pre|post" and "suspend|hibernate|..." on every sleep.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 # After resume it starts a transient systemd unit, outside the sleep service cgroup,
 # so recovery survives that service exiting and does not delay resume. It has a
 # 300 second limit and logs to the journal (tag quectel-usbnet). It passes
 # --from-hook: after a resume no cellular session exists to protect. Remove the file to turn it off.
 tool="$tool"
 lock="$LOCK_FILE"
-log() { \${QUECTEL_RESUME_LOGGER:-logger -t quectel-usbnet}; }
+log() { /usr/bin/logger -t quectel-usbnet; }
 safe() { [ -n "\$(find "\$1" -maxdepth 0 -type "\$2" -user $ROOT_UID ! -perm /022 2>/dev/null)" ]; }
 private() { [ -n "\$(find "\$1" -maxdepth 0 -type f -user $ROOT_UID ! -perm /077 2>/dev/null)" ]; }
 case "\$1" in
@@ -1019,7 +1026,7 @@ case "\$1" in
       echo "refusing to run: flock is missing or \$lock is not a private root-owned file in a root-owned directory" | log
       exit 0
     fi
-    runner="\${QUECTEL_RESUME_RUN:-/usr/bin/systemd-run}"
+    runner="/usr/bin/systemd-run"
     if [ ! -x "\$runner" ]; then
       echo "refusing to run: systemd-run is missing" | log
       exit 0
@@ -1030,11 +1037,11 @@ case "\$1" in
       umask 077
       exec 9>>"\$2"
       if ! flock -n 9; then
-        echo "recovery already running; this resume does nothing" | \$4
+        echo "recovery already running; this resume does nothing" | /usr/bin/logger -t quectel-usbnet
         exit 0
       fi
-      timeout 300 "\$3" recover --from-hook 2>&1 | \$4
-    ' quectel-usbnet-resume "\${QUECTEL_RESUME_DELAY:-5}" "\$lock" "\$tool" "\${QUECTEL_RESUME_LOGGER:-logger -t quectel-usbnet}"; then
+      timeout 300 "\$3" recover --from-hook 2>&1 | /usr/bin/logger -t quectel-usbnet
+    ' quectel-usbnet-resume 5 "\$lock" "\$tool"; then
       echo "could not start the recovery unit (systemd-run failed; an earlier recovery may still be running)" | log
     fi
     ;;
