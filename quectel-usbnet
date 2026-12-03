@@ -36,7 +36,7 @@ secure_environment() {
   unset BASH_ENV ENV CDPATH GLOBIGNORE
   while IFS= read -r name; do
     case $name in
-      QUECTEL_*|RECOVER_*|USB_SYSFS|USB_DRIVERS|MMCLI|NMCLI|SYSTEMCTL|SLEEP_HOOK_DIR|LIBEXEC_DIR)
+      QUECTEL_*|RECOVER_*|USB_SYSFS|USB_DRIVERS|DEV_ROOT|TTY_SYSFS|MMCLI|NMCLI|SYSTEMCTL|SLEEP_HOOK_DIR|LIBEXEC_DIR)
         unset "$name" ;;
     esac
   done < <(compgen -e)
@@ -73,6 +73,8 @@ RECOVER_PID="0620"
 # RECOVER_HOOK_DEADLINE (seconds) stops starting new rungs before the hook's
 # own 300 second timeout kills the run.
 USB_SYSFS=${USB_SYSFS:-/sys/bus/usb/devices}
+DEV_ROOT=${DEV_ROOT:-/dev}
+TTY_SYSFS=${TTY_SYSFS:-/sys/class/tty}
 USB_DRIVERS=${USB_DRIVERS:-/sys/bus/usb/drivers}
 MMCLI=${MMCLI:-mmcli}
 SYSTEMCTL=${SYSTEMCTL:-systemctl}
@@ -216,6 +218,26 @@ quectel_devices() {
       echo "$dir"
     fi
   done
+}
+
+# Validate a canonical tty node and its sysfs ancestry against one USB device.
+port_is_character() { [ -c "$1" ]; }
+validate_port() {
+  local path=$1 dev=$2 canonical name tty_device usb_device ancestor
+  canonical=$(readlink -e -- "$path") || return 1
+  [[ $canonical =~ ^${DEV_ROOT}/ttyUSB[0-9]+$ ]] || return 1
+  port_is_character "$canonical" || return 1
+  name=${canonical##*/}
+  tty_device=$(readlink -e -- "$TTY_SYSFS/$name/device") || return 1
+  usb_device=$(readlink -e -- "$dev") || return 1
+  [[ $tty_device == "$usb_device"/* ]] || return 1
+  ancestor=$tty_device
+  while [ "$ancestor" != "$usb_device" ]; do
+    [ ! -e "$ancestor/idVendor" ] || return 1
+    ancestor=${ancestor%/*}
+  done
+  [ "$(cat "$usb_device/idVendor" 2>/dev/null)" = "$QUECTEL_VID" ] || return 1
+  [ "$(cat "$usb_device/idProduct" 2>/dev/null)" = "$RECOVER_PID" ] || return 1
 }
 
 # The network driver bound to any interface of a USB device, or nothing.
@@ -1193,6 +1215,15 @@ cmd_set() {
     [ "${#devs[@]}" -gt 0 ] || die "no Quectel USB device found; run 'quectel-usbnet status'"
     [ "${#devs[@]}" -eq 1 ] || die "more than one Quectel device; pass --port /dev/ttyUSBn for the one you mean"
     dev=${devs[0]}
+  else
+    for dev in "${devs[@]}"; do
+      if validate_port "$port" "$dev"; then
+        port=$(readlink -e -- "$port")
+        break
+      fi
+      dev=""
+    done
+    [ -n "$dev" ] || die "invalid port: expected a ttyUSB character device belonging to a 2c7c:0620 Quectel USB device"
   fi
 
   if mm_active; then

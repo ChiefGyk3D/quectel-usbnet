@@ -120,6 +120,30 @@ ln -s "$tmp/real/4-4" "$tmp/devices/4-4"
 expect_eq "device_ttys follows the symlinked device directory" \
   "$(device_ttys "$tmp/devices/4-4" | xargs -n1 basename | tr '\n' ' ')" "ttyUSB2 ttyUSB3 "
 
+# --- explicit port validation ------------------------------------------------
+DEV_ROOT="$tmp/dev"; TTY_SYSFS="$tmp/tty-class"; USB_SYSFS="$tmp/port-usb"
+mkdir -p "$DEV_ROOT" "$TTY_SYSFS/ttyUSB0" "$TTY_SYSFS/ttyUSB1" "$USB_SYSFS/7-2/iface" "$USB_SYSFS/8-1/iface"
+printf 2c7c >"$USB_SYSFS/7-2/idVendor"; printf 0620 >"$USB_SYSFS/7-2/idProduct"
+printf 2c7c >"$USB_SYSFS/8-1/idVendor"; printf 0620 >"$USB_SYSFS/8-1/idProduct"
+touch "$DEV_ROOT/ttyUSB0" "$DEV_ROOT/ttyUSB1" "$DEV_ROOT/ttyUSB2"
+ln -s "$USB_SYSFS/7-2/iface" "$TTY_SYSFS/ttyUSB0/device"
+ln -s "$USB_SYSFS/8-1/iface" "$TTY_SYSFS/ttyUSB1/device"
+ln -s /etc/passwd "$DEV_ROOT/ttyUSB3"
+port_is_character() { [[ $1 == "$DEV_ROOT/ttyUSB0" || $1 == "$DEV_ROOT/ttyUSB1" ]]; }
+for bad in /etc/passwd "$DEV_ROOT/ttyUSB3" "$DEV_ROOT/ttyUSB2" "$DEV_ROOT/ttyUSB1"; do
+  if validate_port "$bad" "$USB_SYSFS/7-2" >/dev/null 2>&1; then
+    fail "reject invalid port $bad"
+  else
+    ok "reject invalid port $bad"
+  fi
+done
+if validate_port "$DEV_ROOT/ttyUSB0" "$USB_SYSFS/7-2" >/dev/null 2>&1; then
+  ok "accept selected device port"
+else
+  fail "accept selected device port"
+fi
+unset -f port_is_character
+
 # --- recover: the escalating ladder, against stub nmcli/mmcli/systemctl -------
 # Every external command goes through a seam (NMCLI, MMCLI, SYSTEMCTL, USB_SYSFS,
 # RECOVER_SLEEP, SLEEP_HOOK_DIR) or an overridable function (is_root, reexec_root,
