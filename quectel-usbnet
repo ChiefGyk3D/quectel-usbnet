@@ -36,8 +36,9 @@ secure_environment() {
   unset BASH_ENV ENV CDPATH GLOBIGNORE
   while IFS= read -r name; do
     case $name in
-      QUECTEL_*|RECOVER_*|USB_SYSFS|USB_DRIVERS|DEV_ROOT|TTY_SYSFS|MMCLI|NMCLI|SYSTEMCTL|SLEEP_HOOK_DIR|LIBEXEC_DIR)
-        unset "$name" ;;
+      QUECTEL_* | RECOVER_* | USB_SYSFS | USB_DRIVERS | DEV_ROOT | TTY_SYSFS | MMCLI | NMCLI | SYSTEMCTL | SLEEP_HOOK_DIR | LIBEXEC_DIR)
+        unset "$name"
+        ;;
     esac
   done < <(compgen -e)
   PATH=/usr/sbin:/usr/bin:/sbin:/bin

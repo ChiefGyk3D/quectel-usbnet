@@ -43,7 +43,11 @@ expect_contains() {
 source "$TOOL"
 
 # Privileged initialization is callable in this unprivileged test process.
-secure_result=$(export MMCLI=/tmp/unsafe USB_SYSFS=/tmp/unsafe RECOVER_SLEEP=/tmp/unsafe XDG_RUNTIME_DIR=/tmp/unsafe; secure_environment; printf '%s|%s|%s|%s' "$MMCLI" "${USB_SYSFS-unset}" "${RECOVER_SLEEP-unset}" "$XDG_RUNTIME_DIR")
+secure_result=$(
+  export MMCLI=/tmp/unsafe USB_SYSFS=/tmp/unsafe RECOVER_SLEEP=/tmp/unsafe XDG_RUNTIME_DIR=/tmp/unsafe
+  secure_environment
+  printf '%s|%s|%s|%s' "$MMCLI" "${USB_SYSFS-unset}" "${RECOVER_SLEEP-unset}" "$XDG_RUNTIME_DIR"
+)
 expect_eq "privileged environment ignores command and path overrides" "$secure_result" '/usr/bin/mmcli|unset|/usr/bin/sleep|/run/user/0'
 
 root_result=$(MMCLI=/tmp/unsafe bash -c 'source <(sed "s/\[ \"\$EUID\" -eq 0 \]/[ 0 -eq 0 ]/" "$1"); printf "%s" "$MMCLI"' _ "$TOOL")
@@ -121,10 +125,14 @@ expect_eq "device_ttys follows the symlinked device directory" \
   "$(device_ttys "$tmp/devices/4-4" | xargs -n1 basename | tr '\n' ' ')" "ttyUSB2 ttyUSB3 "
 
 # --- explicit port validation ------------------------------------------------
-DEV_ROOT="$tmp/dev"; TTY_SYSFS="$tmp/tty-class"; USB_SYSFS="$tmp/port-usb"
+DEV_ROOT="$tmp/dev"
+TTY_SYSFS="$tmp/tty-class"
+USB_SYSFS="$tmp/port-usb"
 mkdir -p "$DEV_ROOT" "$TTY_SYSFS/ttyUSB0" "$TTY_SYSFS/ttyUSB1" "$USB_SYSFS/7-2/iface" "$USB_SYSFS/8-1/iface"
-printf 2c7c >"$USB_SYSFS/7-2/idVendor"; printf 0620 >"$USB_SYSFS/7-2/idProduct"
-printf 2c7c >"$USB_SYSFS/8-1/idVendor"; printf 0620 >"$USB_SYSFS/8-1/idProduct"
+printf 2c7c >"$USB_SYSFS/7-2/idVendor"
+printf 0620 >"$USB_SYSFS/7-2/idProduct"
+printf 2c7c >"$USB_SYSFS/8-1/idVendor"
+printf 0620 >"$USB_SYSFS/8-1/idProduct"
 touch "$DEV_ROOT/ttyUSB0" "$DEV_ROOT/ttyUSB1" "$DEV_ROOT/ttyUSB2"
 ln -s "$USB_SYSFS/7-2/iface" "$TTY_SYSFS/ttyUSB0/device"
 ln -s "$USB_SYSFS/8-1/iface" "$TTY_SYSFS/ttyUSB1/device"
@@ -715,8 +723,8 @@ LOGGER
 chmod +x "$tmp/logger"
 prepare_test_hook() {
   sed -e "s|/usr/bin/systemd-run|$tmp/systemd-run|g" \
-      -e "s|/usr/bin/logger|$tmp/logger|g" \
-      -e 's/ quectel-usbnet-resume 5 / quectel-usbnet-resume 0 /' "$hook" >"$tmp/test-hook"
+    -e "s|/usr/bin/logger|$tmp/logger|g" \
+    -e 's/ quectel-usbnet-resume 5 / quectel-usbnet-resume 0 /' "$hook" >"$tmp/test-hook"
   chmod +x "$tmp/test-hook"
 }
 : >"$HOOK_LOG"
