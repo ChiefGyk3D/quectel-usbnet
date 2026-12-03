@@ -1086,8 +1086,63 @@ copy_has_header() {
   [ -f "$1" ] && [ ! -L "$1" ] && grep -qF "$COPY_MARK" "$1"
 }
 
+# Open each component without following symlinks, then copy from the checked
+# descriptor. The directory descriptors keep rename races from redirecting us.
+trusted_source_copy() {
+  /usr/bin/python3 -I - "$1" "$2" "$3" "$4" "$ROOT_GID" "$ROOT_UID" <<'PYCODE'
+import os, stat, sys, tempfile
+
+source, destination, root_uid, user_uid, root_gid, destination_uid = sys.argv[1:]
+root_uid, root_gid = int(root_uid), int(root_gid)
+allowed = {root_uid}
+if user_uid.isascii() and user_uid.isdecimal() and int(user_uid) != 0:
+    allowed.add(int(user_uid))
+parts = os.path.abspath(source).split('/')[1:]
+fd = None
+temporary = None
+try:
+    directory = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    unsafe_parent = False
+    try:
+        for part in [''] + parts[:-1]:
+            if part:
+                next_directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+                os.close(directory)
+                directory = next_directory
+            info = os.fstat(directory)
+            if info.st_uid not in allowed or info.st_mode & 0o022:
+                unsafe_parent = True
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+    finally:
+        os.close(directory)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid not in allowed or info.st_mode & 0o022:
+        raise ValueError('unsafe source file')
+    if unsafe_parent:
+        raise ValueError('unsafe source parent directory')
+    out, temporary = tempfile.mkstemp(prefix='.quectel-usbnet-', dir=os.path.dirname(destination))
+    with os.fdopen(out, 'wb') as output, os.fdopen(fd, 'rb') as input_file:
+        fd = None
+        while chunk := input_file.read(1024 * 1024):
+            output.write(chunk)
+        output.flush()
+        os.fchown(output.fileno(), int(destination_uid), root_gid)
+        os.fchmod(output.fileno(), 0o755)
+    os.replace(temporary, destination)
+    temporary = None
+except (OSError, ValueError) as error:
+    print(f'refusing resume tool source: {error}', file=sys.stderr)
+    sys.exit(1)
+finally:
+    if fd is not None:
+        os.close(fd)
+    if temporary is not None:
+        os.unlink(temporary)
+PYCODE
+}
+
 cmd_install_resume_hook() {
-  local dry=false src="" target copy
+  local dry=false src="" target copy invoking_uid=""
   while [ $# -gt 0 ]; do
     case $1 in
       --dry-run)
@@ -1103,7 +1158,6 @@ cmd_install_resume_hook() {
     esac
   done
   [ -n "$src" ] || src=${BASH_SOURCE[0]}
-  src=$(readlink -f "$src")
   target="$SLEEP_HOOK_DIR/$HOOK_NAME"
   copy="$LIBEXEC_DIR/$COPY_NAME"
   if $dry; then
@@ -1117,7 +1171,6 @@ cmd_install_resume_hook() {
     reexec_root install-resume-hook --tool "$src"
     return $?
   fi
-  [ -f "$src" ] || die "$src is not a file; pass --tool PATH to the script to copy"
   # Everything is checked before anything is written.
   if [ -e "$target" ] || [ -L "$target" ]; then
     hook_is_ours "$target" || die "$target exists and was not written by quectel-usbnet; not overwriting it"
@@ -1129,7 +1182,12 @@ cmd_install_resume_hook() {
   mkdir -p "$SLEEP_HOOK_DIR"
   root_safe "$LIBEXEC_DIR" d || die "$LIBEXEC_DIR is not safe: it must be a directory owned by root that group and others cannot write"
   root_safe "$SLEEP_HOOK_DIR" d || die "$SLEEP_HOOK_DIR is not safe: it must be a directory owned by root that group and others cannot write"
-  install -m 0755 -o "$ROOT_UID" -g "$ROOT_GID" "$src" "$copy"
+  if [[ ${SUDO_UID:-} =~ ^[0-9]+$ ]] && [[ ${SUDO_UID} =~ [1-9] ]]; then
+    invoking_uid=$SUDO_UID
+  elif [[ ${PKEXEC_UID:-} =~ ^[0-9]+$ ]] && [[ ${PKEXEC_UID} =~ [1-9] ]]; then
+    invoking_uid=$PKEXEC_UID
+  fi
+  trusted_source_copy "$src" "$copy" "$ROOT_UID" "$invoking_uid" || die "refusing unsafe resume tool source"
   hook_text "$copy" >"$target.new"
   chmod 0755 "$target.new"
   mv -f "$target.new" "$target"

@@ -674,6 +674,25 @@ expect_eq "no other command installs a hook or a copy" \
     installed_files
   )" ""
 
+# Exercise source checks on a path without the world-writable /tmp ancestor.
+source_test_dir=$(mktemp -d "$PWD/.q38-source.XXXXXX")
+trap 'rm -rf "$source_test_dir"; cleanup' EXIT
+printf 'safe source\n' >"$source_test_dir/tool"
+chmod 644 "$source_test_dir/tool"
+source_root_uid=$(stat -c %u /)
+source_user_uid=$(id -u)
+if trusted_source_copy "$source_test_dir/tool" "$tmp/source-copy" "$source_root_uid" "$source_user_uid"; then ok "trusted user-owned source is accepted"; else fail "trusted user-owned source is accepted"; fi
+chmod 664 "$source_test_dir/tool"
+if (trusted_source_copy "$source_test_dir/tool" "$tmp/source-copy" "$source_root_uid" "$source_user_uid") >/dev/null 2>&1; then fail "group-writable source is refused"; else ok "group-writable source is refused"; fi
+chmod 644 "$source_test_dir/tool"
+out=$(trusted_source_copy "$source_test_dir/tool" "$tmp/source-copy" "$source_root_uid" 123456 2>&1) || true
+expect_contains "source owned by another user is refused" "$out" "unsafe source file"
+chmod 707 "$source_test_dir"
+if (trusted_source_copy "$source_test_dir/tool" "$tmp/source-copy" "$source_root_uid" "$source_user_uid") >/dev/null 2>&1; then fail "other-writable source parent is refused"; else ok "other-writable source parent is refused"; fi
+chmod 700 "$source_test_dir"
+# Existing hook tests use /tmp fixtures; source validation is exercised above.
+trusted_source_copy() { install -m 0755 -o "$ROOT_UID" -g "$ROOT_GID" "$1" "$2"; }
+
 hooktool="$tmp/hooktool"
 cat >"$hooktool" <<'HT'
 #!/usr/bin/env bash
