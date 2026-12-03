@@ -42,6 +42,10 @@ expect_contains() {
 # shellcheck source=quectel-usbnet
 source "$TOOL"
 
+# Privileged initialization is callable in this unprivileged test process.
+secure_result=$(export MMCLI=/tmp/unsafe USB_SYSFS=/tmp/unsafe RECOVER_SLEEP=/tmp/unsafe; secure_environment; printf '%s|%s|%s' "$MMCLI" "${USB_SYSFS-unset}" "${RECOVER_SLEEP-unset}")
+expect_eq "privileged environment ignores command and path overrides" "$secure_result" '/usr/bin/mmcli|unset|unset'
+
 # --- mode mapping -----------------------------------------------------------
 expect_eq "qmi maps to 0" "$(mode_to_value qmi)" 0
 expect_eq "rmnet is an alias for qmi" "$(mode_to_value RMNET)" 0

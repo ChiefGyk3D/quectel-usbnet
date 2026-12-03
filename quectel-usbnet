@@ -27,6 +27,31 @@
 # rung at a time.
 set -euo pipefail
 
+# Privileged entry points must not inherit test seams or tool paths.
+secure_environment() {
+  local name
+  while IFS= read -r name; do
+    [ "$name" = secure_environment ] || unset -f "$name"
+  done < <(compgen -A function)
+  unset BASH_ENV ENV CDPATH GLOBIGNORE
+  while IFS= read -r name; do
+    case $name in
+      QUECTEL_*|RECOVER_*|USB_SYSFS|USB_DRIVERS|MMCLI|NMCLI|SYSTEMCTL|SLEEP_HOOK_DIR|LIBEXEC_DIR)
+        unset "$name" ;;
+    esac
+  done < <(compgen -e)
+  PATH=/usr/sbin:/usr/bin:/sbin:/bin
+  export PATH
+  MMCLI=/usr/bin/mmcli
+  NMCLI=/usr/bin/nmcli
+  SYSTEMCTL=/usr/bin/systemctl
+  export MMCLI NMCLI SYSTEMCTL
+}
+
+if [ "$EUID" -eq 0 ] || { [ "${1:-}" = recover ] && [[ " ${*} " == *' --from-hook '* ]]; }; then
+  secure_environment
+fi
+
 VERSION="0.1.0"
 QUECTEL_VID="2c7c"
 AT_TIMEOUT=3
@@ -1178,7 +1203,7 @@ cmd_set() {
 
   current_raw=$(at_cmd "$port" 'AT+QCFG="usbnet"') || die "cannot talk to $port"
   current=$(printf '%s' "$current_raw" | parse_usbnet)
-  [ -n "$current" ] || die "could not read the usbnet mode (got: $(printf '%s' "$current_raw" | tr '\r\n' '  '))"
+  [ -n "$current" ] || die "could not read the usbnet mode from the modem response"
   say "current mode: $(value_to_name "$current") (usbnet $current)"
   say "rollback:     quectel-usbnet set $(value_to_name "$current")"
   if [ "$current" = "$value" ]; then
