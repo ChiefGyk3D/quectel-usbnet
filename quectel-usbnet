@@ -27,7 +27,7 @@
 # rung at a time.
 set -euo pipefail
 
-# Privileged entry points must not inherit test seams or tool paths.
+# The hook and root entry points start bash with a scrubbed environment; in-script cleanup is defense in depth.
 secure_environment() {
   local name
   while IFS= read -r name; do
@@ -239,6 +239,7 @@ validate_port() {
   done
   [ "$(cat "$usb_device/idVendor" 2>/dev/null)" = "$QUECTEL_VID" ] || return 1
   [ "$(cat "$usb_device/idProduct" 2>/dev/null)" = "$RECOVER_PID" ] || return 1
+  VALIDATED_PORT=$canonical
 }
 
 # The network driver bound to any interface of a USB device, or nothing.
@@ -1063,7 +1064,7 @@ case "\$1" in
         echo "recovery already running; this resume does nothing" | /usr/bin/logger -t quectel-usbnet
         exit 0
       fi
-      timeout 300 "\$3" recover --from-hook 2>&1 | /usr/bin/logger -t quectel-usbnet
+      timeout 300 /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/bash "\$3" recover --from-hook 2>&1 | /usr/bin/logger -t quectel-usbnet
     ' quectel-usbnet-resume 5 "\$lock" "\$tool"; then
       echo "could not start the recovery unit (systemd-run failed; an earlier recovery may still be running)" | log
     fi
@@ -1277,7 +1278,7 @@ cmd_set() {
   else
     for dev in "${devs[@]}"; do
       if validate_port "$port" "$dev"; then
-        port=$(readlink -e -- "$port")
+        port=$VALIDATED_PORT
         break
       fi
       dev=""

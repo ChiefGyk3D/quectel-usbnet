@@ -150,6 +150,25 @@ if validate_port "$DEV_ROOT/ttyUSB0" "$USB_SYSFS/7-2" >/dev/null 2>&1; then
 else
   fail "accept selected device port"
 fi
+# Repoint the original symlink immediately after validation; cmd_set must use
+# the canonical path that passed validation for its AT command.
+ln -s "$DEV_ROOT/ttyUSB0" "$DEV_ROOT/selected"
+(
+  id() { [ "$1" = -u ] && echo 0; }
+  quectel_devices() { echo "$USB_SYSFS/7-2"; }
+  mm_active() { return 1; }
+  at_cmd() {
+    printf '%s' "$1" >"$tmp/validated-port"
+    printf '+QCFG: "usbnet",0\nOK\n'
+  }
+  eval "$(declare -f validate_port | sed '1s/validate_port/validate_port_original/')"
+  validate_port() {
+    validate_port_original "$@" || return 1
+    ln -sfn "$DEV_ROOT/ttyUSB1" "$DEV_ROOT/selected"
+  }
+  cmd_set qmi --port "$DEV_ROOT/selected" >/dev/null
+)
+expect_eq "set uses the validated port after the symlink changes" "$(cat "$tmp/validated-port")" "$DEV_ROOT/ttyUSB0"
 unset -f port_is_character
 
 # --- recover: the escalating ladder, against stub nmcli/mmcli/systemctl -------
@@ -698,15 +717,15 @@ expect_contains "source owned by another user is refused" "$out" "unsafe source 
 chmod 707 "$source_test_dir"
 if (trusted_source_copy "$source_test_dir/tool" "$tmp/source-copy" "$source_root_uid" "$source_user_uid") >/dev/null 2>&1; then fail "other-writable source parent is refused"; else ok "other-writable source parent is refused"; fi
 chmod 700 "$source_test_dir"
-# Existing hook tests use /tmp fixtures; source validation is exercised above.
-trusted_source_copy() { install -m 0755 -o "$ROOT_UID" -g "$ROOT_GID" "$1" "$2"; }
-
-hooktool="$tmp/hooktool"
+# The source tree has safe ancestors; /tmp does not. Map the sandbox's
+# root-owned ancestors through the same invoking-user path used with sudo.
+export SUDO_UID=$source_root_uid
+hooktool="$source_test_dir/hooktool"
 cat >"$hooktool" <<'HT'
 #!/usr/bin/env bash
 echo "hook ran: $*" | tee -a "$HOOK_LOG"
 HT
-chmod +x "$hooktool"
+chmod 755 "$hooktool"
 export HOOK_LOG="$tmp/hook.log" RUN_ARGS="$tmp/run-args"
 cat >"$tmp/systemd-run" <<'RUN'
 #!/bin/sh
@@ -724,6 +743,7 @@ chmod +x "$tmp/logger"
 prepare_test_hook() {
   sed -e "s|/usr/bin/systemd-run|$tmp/systemd-run|g" \
     -e "s|/usr/bin/logger|$tmp/logger|g" \
+    -e "s|/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin|/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOOK_LOG=$HOOK_LOG RELEASE=${RELEASE:-$tmp/release}|" \
     -e 's/ quectel-usbnet-resume 5 / quectel-usbnet-resume 0 /' "$hook" >"$tmp/test-hook"
   chmod +x "$tmp/test-hook"
 }
@@ -745,6 +765,10 @@ for bad in "$hooktool" "$HOME" "$HERE" "$TOOL"; do
     ok "the hook never names a source or user path"
   fi
 done
+expect_contains "the hook starts bash with a scrubbed environment" "$hook_text" 'timeout 300 /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/bash "$3" recover --from-hook'
+chmod 666 "$hooktool"
+if (cmd_install_resume_hook --tool "$hooktool") >/dev/null 2>&1; then fail "install refuses an unsafe source"; else ok "install refuses an unsafe source"; fi
+chmod 755 "$hooktool"
 expect_contains "the hook is time limited" "$hook_text" "timeout"
 if printf '%s\n' "$hook_text" | grep -Eq '(^|[[:space:]])&[[:space:]]*$'; then fail "the hook has no bare background operator"; else ok "the hook has no bare background operator"; fi
 
@@ -789,7 +813,7 @@ wait_lock_free || true
 
 # Single flight: a second resume while a recovery is running does nothing, and the
 # lock is held by the whole background run, not just until the hook returns.
-blocktool="$tmp/blocktool"
+blocktool="$source_test_dir/blocktool"
 cat >"$blocktool" <<'BT'
 #!/bin/sh
 # quectel-usbnet: read or change the USB network mode
@@ -801,7 +825,7 @@ while [ ! -e "$RELEASE" ] && [ "$n" -lt 150 ]; do
 done
 echo "recover finished" >>"$HOOK_LOG"
 BT
-chmod +x "$blocktool"
+chmod 755 "$blocktool"
 export RELEASE="$tmp/release" JOURNAL="$tmp/journal"
 rm -f "$RELEASE" "$JOURNAL"
 : >"$HOOK_LOG"
