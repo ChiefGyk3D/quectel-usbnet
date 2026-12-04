@@ -701,13 +701,18 @@ expect_eq "no other command installs a hook or a copy" \
     installed_files
   )" ""
 
-# Exercise source checks on a path without the world-writable /tmp ancestor.
+# Exercise source checks, including the root-owned sticky /tmp ancestor.
+sticky_source_dir=$(mktemp -d /tmp/q38-source.XXXXXX)
+printf 'safe source\n' >"$sticky_source_dir/tool"
+chmod 644 "$sticky_source_dir/tool"
+source_root_uid=$(stat -c %u /)
+source_user_uid=$(id -u)
+if trusted_source_copy "$sticky_source_dir/tool" "$tmp/source-copy" "$source_root_uid" "$source_user_uid"; then ok "root-owned sticky source parent is accepted"; else fail "root-owned sticky source parent is accepted"; fi
+rm -rf "$sticky_source_dir"
 source_test_dir=$(mktemp -d "$PWD/.q38-source.XXXXXX")
 trap 'rm -rf "$source_test_dir"; cleanup' EXIT
 printf 'safe source\n' >"$source_test_dir/tool"
 chmod 644 "$source_test_dir/tool"
-source_root_uid=$(stat -c %u /)
-source_user_uid=$(id -u)
 if trusted_source_copy "$source_test_dir/tool" "$tmp/source-copy" "$source_root_uid" "$source_user_uid"; then ok "trusted user-owned source is accepted"; else fail "trusted user-owned source is accepted"; fi
 chmod 664 "$source_test_dir/tool"
 if (trusted_source_copy "$source_test_dir/tool" "$tmp/source-copy" "$source_root_uid" "$source_user_uid") >/dev/null 2>&1; then fail "group-writable source is refused"; else ok "group-writable source is refused"; fi
@@ -716,8 +721,10 @@ out=$(trusted_source_copy "$source_test_dir/tool" "$tmp/source-copy" "$source_ro
 expect_contains "source owned by another user is refused" "$out" "unsafe source file"
 chmod 707 "$source_test_dir"
 if (trusted_source_copy "$source_test_dir/tool" "$tmp/source-copy" "$source_root_uid" "$source_user_uid") >/dev/null 2>&1; then fail "other-writable source parent is refused"; else ok "other-writable source parent is refused"; fi
+chmod 770 "$source_test_dir"
+if (trusted_source_copy "$source_test_dir/tool" "$tmp/source-copy" "$source_root_uid" "$source_user_uid") >/dev/null 2>&1; then fail "group-writable source parent is refused"; else ok "group-writable source parent is refused"; fi
 chmod 700 "$source_test_dir"
-# The source tree has safe ancestors; /tmp does not. Map the sandbox's
+# The source tree has safe ancestors. Map the sandbox's
 # root-owned ancestors through the same invoking-user path used with sudo.
 export SUDO_UID=$source_root_uid
 hooktool="$source_test_dir/hooktool"

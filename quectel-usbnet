@@ -1112,7 +1112,8 @@ try:
                 os.close(directory)
                 directory = next_directory
             info = os.fstat(directory)
-            if info.st_uid not in allowed or info.st_mode & 0o022:
+            protected_shared = info.st_uid == root_uid and info.st_mode & stat.S_ISVTX
+            if info.st_uid not in allowed or (info.st_mode & 0o022 and not protected_shared):
                 unsafe_parent = True
         fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
     finally:
