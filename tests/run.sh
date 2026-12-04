@@ -707,7 +707,33 @@ printf 'safe source\n' >"$sticky_source_dir/tool"
 chmod 644 "$sticky_source_dir/tool"
 source_root_uid=$(stat -c %u /)
 source_user_uid=$(id -u)
-if trusted_source_copy "$sticky_source_dir/tool" "$tmp/source-copy" "$source_root_uid" "$source_user_uid"; then ok "root-owned sticky source parent is accepted"; else fail "root-owned sticky source parent is accepted"; fi
+for parent_mode in sticky nonsticky; do
+  if /usr/bin/python3 - "$PWD/quectel-usbnet" "$sticky_source_dir/tool" "$tmp/source-copy" "$source_user_uid" "$(id -g)" "$parent_mode" <<'PY'
+import os, stat, sys
+script, source, destination, uid, gid, mode = sys.argv[1:]
+code = open(script).read().split("<<'PYCODE'", 1)[1].split('\nPYCODE', 1)[0]
+original = os.fstat
+tmp_stat = os.stat('/tmp')
+root_stat = os.stat('/')
+def fake_fstat(fd):
+    info = original(fd)
+    if (info.st_dev, info.st_ino) == (root_stat.st_dev, root_stat.st_ino):
+        values = list(info)
+        values[stat.ST_UID] = 0
+        return os.stat_result(values)
+    if (info.st_dev, info.st_ino) == (tmp_stat.st_dev, tmp_stat.st_ino):
+        values = list(info)
+        values[stat.ST_UID] = 0
+        values[stat.ST_MODE] = (info.st_mode | 0o002 | stat.S_ISVTX) if mode == 'sticky' else ((info.st_mode | 0o002) & ~stat.S_ISVTX)
+        return os.stat_result(values)
+    return info
+os.fstat = fake_fstat
+sys.argv = ['-', source, destination, uid, uid, gid, uid]
+exec(code)
+PY
+  then result=accepted; else result=refused; fi
+  if [[ $parent_mode == sticky && $result == accepted ]] || [[ $parent_mode == nonsticky && $result == refused ]]; then ok "uid-0-owned $parent_mode other-writable parent is $result"; else fail "uid-0-owned $parent_mode other-writable parent is $result"; fi
+done
 rm -rf "$sticky_source_dir"
 source_test_dir=$(mktemp -d "$PWD/.q38-source.XXXXXX")
 trap 'rm -rf "$source_test_dir"; cleanup' EXIT
