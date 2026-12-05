@@ -44,11 +44,11 @@ source "$TOOL"
 
 # Privileged initialization is callable in this unprivileged test process.
 secure_result=$(
-  export MMCLI=/tmp/unsafe USB_SYSFS=/tmp/unsafe RECOVER_SLEEP=/tmp/unsafe XDG_RUNTIME_DIR=/tmp/unsafe
+  export MMCLI=/tmp/unsafe USB_SYSFS=/tmp/unsafe RECOVER_SLEEP=/tmp/unsafe XDG_RUNTIME_DIR=/tmp/unsafe QUECTEL_CGROUP_FILE=/tmp/unsafe
   secure_environment
-  printf '%s|%s|%s|%s' "$MMCLI" "${USB_SYSFS-unset}" "${RECOVER_SLEEP-unset}" "$XDG_RUNTIME_DIR"
+  printf '%s|%s|%s|%s|%s' "$MMCLI" "${USB_SYSFS-unset}" "${RECOVER_SLEEP-unset}" "$XDG_RUNTIME_DIR" "${QUECTEL_CGROUP_FILE-unset}"
 )
-expect_eq "privileged environment ignores command and path overrides" "$secure_result" '/usr/bin/mmcli|unset|/usr/bin/sleep|/run/user/0'
+expect_eq "privileged environment ignores command and path overrides" "$secure_result" '/usr/bin/mmcli|unset|/usr/bin/sleep|/run/user/0|unset'
 
 root_result=$(MMCLI=/tmp/unsafe bash -c 'source <(sed "s/\[ \"\$EUID\" -eq 0 \]/[ 0 -eq 0 ]/" "$1"); printf "%s" "$MMCLI"' _ "$TOOL")
 expect_eq "root entry ignores command overrides" "$root_result" '/usr/bin/mmcli'
@@ -270,6 +270,8 @@ echo 0125 >"$USB_SYSFS/3-1/idProduct"
 echo 8087 >"$USB_SYSFS/1-1/idVendor"
 echo 0a2b >"$USB_SYSFS/1-1/idProduct"
 
+QUECTEL_CGROUP_FILE="$tmp/cgroup"
+printf '%s\n' '0::/system.slice/quectel-usbnet-resume.service' >"$QUECTEL_CGROUP_FILE"
 is_root() { [ "${TEST_ROOT:-yes}" = yes ]; }
 reexec_root() { echo "REEXEC $*"; }
 sysfs_write() {
@@ -643,9 +645,23 @@ run_recover --from-hook </dev/null
 expect_eq "hook mode stops at the first rung that heals: exit 0" "$code" 0
 expect_not_called "hook mode does not climb past a healing rung" "sysfs_write"
 expect_not_called "hook mode does not reset the modem when a lower rung heals" "at_cmd"
+# Guards the root and exact unit-cgroup check before dry-run or any rung.
+scenario none listed
+printf '%s\n' '0::/system.slice/not-quectel-usbnet-resume.service' >"$QUECTEL_CGROUP_FILE"
+for args in '--from-hook' '--from-hook --from 5' '--from-hook --dry-run'; do
+  # Intentional word splitting supplies the individual options.
+  # shellcheck disable=SC2086
+  run_recover $args
+  expect_eq "outside hook unit ($args) is refused" "$code" 1
+  expect_contains "outside hook unit ($args) explains refusal" "$out" "requires root in the quectel-usbnet-resume.service cgroup"
+  expect_eq "outside hook unit ($args) runs no rung" "$(calls)" ""
+done
+printf '%s\n' '0::/system.slice/quectel-usbnet-resume.service' >"$QUECTEL_CGROUP_FILE"
 scenario none listed
 TEST_ROOT=no run_recover --from-hook
-expect_contains "hook mode without root re-executes with the hook flag" "$out" "REEXEC recover --from-hook"
+expect_eq "non-root hook mode is refused" "$code" 1
+expect_contains "non-root hook mode explains refusal" "$out" "requires root in the quectel-usbnet-resume.service cgroup"
+expect_eq "non-root hook mode runs no rung" "$(calls)" ""
 # Bounded retry: the cap and the deadline stop the climb.
 scenario none
 RECOVER_HOOK_ITER=2 run_recover --from-hook </dev/null

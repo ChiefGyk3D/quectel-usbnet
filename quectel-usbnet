@@ -73,6 +73,7 @@ RECOVER_PID="0620"
 # the rungs tried, RECOVER_HOOK_GAP is the wait after each, and
 # RECOVER_HOOK_DEADLINE (seconds) stops starting new rungs before the hook's
 # own 300 second timeout kills the run.
+QUECTEL_CGROUP_FILE=${QUECTEL_CGROUP_FILE:-/proc/self/cgroup}
 USB_SYSFS=${USB_SYSFS:-/sys/bus/usb/devices}
 DEV_ROOT=${DEV_ROOT:-/dev}
 TTY_SYSFS=${TTY_SYSFS:-/sys/class/tty}
@@ -974,17 +975,18 @@ cmd_recover() {
       *) usage ;;
     esac
   done
+  if $hook; then
+    if ! is_root || ! grep -Eq '^[^:]*:[^:]*:(.*/)?quectel-usbnet-resume[.]service(/|$)' "$QUECTEL_CGROUP_FILE" 2>/dev/null; then
+      say "hook mode requires root in the quectel-usbnet-resume.service cgroup"
+      return 1
+    fi
+  fi
   if $dry; then
     recover_dry_run
     return 0
   fi
 
   if $hook; then
-    if ! is_root; then
-      say "hook mode needs root; re-running with sudo or pkexec"
-      reexec_root recover --from-hook --from "$from"
-      return $?
-    fi
     recover_hook_loop "$from"
     return $?
   fi
