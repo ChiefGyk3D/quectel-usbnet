@@ -36,7 +36,7 @@ secure_environment() {
   unset BASH_ENV ENV CDPATH GLOBIGNORE
   while IFS= read -r name; do
     case $name in
-      QUECTEL_* | RECOVER_* | USB_SYSFS | USB_DRIVERS | DEV_ROOT | TTY_SYSFS | MMCLI | NMCLI | SYSTEMCTL | SLEEP_HOOK_DIR | LIBEXEC_DIR)
+      QUECTEL_* | RECOVER_* | USB_SYSFS | USB_DRIVERS | DEV_ROOT | TTY_SYSFS | WDM_SYSFS | MMCLI | NMCLI | SYSTEMCTL | SLEEP_HOOK_DIR | LIBEXEC_DIR)
         unset "$name"
         ;;
     esac
@@ -76,6 +76,7 @@ RECOVER_PID="0620"
 USB_SYSFS=${USB_SYSFS:-/sys/bus/usb/devices}
 DEV_ROOT=${DEV_ROOT:-/dev}
 TTY_SYSFS=${TTY_SYSFS:-/sys/class/tty}
+WDM_SYSFS=${WDM_SYSFS:-/sys/class/usbmisc}
 USB_DRIVERS=${USB_DRIVERS:-/sys/bus/usb/drivers}
 MMCLI=${MMCLI:-mmcli}
 SYSTEMCTL=${SYSTEMCTL:-systemctl}
@@ -242,6 +243,27 @@ validate_port() {
   VALIDATED_PORT=$canonical
 }
 
+# Validate the nearest USB device behind a cdc-wdm class device.
+validate_wdm() {
+  local path=$1 canonical name ancestor
+  canonical=$(readlink -e -- "$path") || return 1
+  [[ $canonical =~ ^${DEV_ROOT}/cdc-wdm[0-9]+$ ]] || return 1
+  port_is_character "$canonical" || return 1
+  name=${canonical##*/}
+  ancestor=$(readlink -e -- "$WDM_SYSFS/$name/device") || return 1
+  while [ "$ancestor" != / ]; do
+    if [ -e "$ancestor/idVendor" ]; then
+      [ "$(cat "$ancestor/idVendor" 2>/dev/null)" = "$QUECTEL_VID" ] || return 1
+      [ "$(cat "$ancestor/idProduct" 2>/dev/null)" = "$RECOVER_PID" ] || return 1
+      VALIDATED_WDM=$canonical
+      return 0
+    fi
+    ancestor=${ancestor%/*}
+    [ -n "$ancestor" ] || ancestor=/
+  done
+  return 1
+}
+
 # The network driver bound to any interface of a USB device, or nothing.
 bound_net_driver() {
   local dev=$1 iface drv
@@ -299,7 +321,7 @@ device_ttys() {
 # trap as device_ttys: without -L, find prints nothing.
 device_wdm() {
   find -L "$1" -maxdepth 3 -name 'cdc-wdm*' 2>/dev/null | sort | while read -r n; do
-    echo "/dev/$(basename "$n")"
+    echo "$DEV_ROOT/$(basename "$n")"
   done
 }
 
@@ -1427,6 +1449,9 @@ cmd_sim_recover() {
     [ "${#devs[@]}" -eq 1 ] || sim_fail "more than one cdc-wdm node; pass --device /dev/cdc-wdmN"
     wdm=${devs[0]}
   fi
+
+  validate_wdm "$wdm" || sim_fail "invalid cdc-wdm device or not a $QUECTEL_VID:$RECOVER_PID USB device: $wdm"
+  wdm=$VALIDATED_WDM
 
   state=$(sim_app_state "$wdm")
   [ -n "$state" ] || sim_fail "could not read the USIM state from $wdm"

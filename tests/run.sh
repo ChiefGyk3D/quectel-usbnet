@@ -1182,10 +1182,75 @@ case $out in
   *) ok "a ready USIM is not flagged" ;;
 esac
 
+# The recovery tests use the same class and character-device seams as port validation.
+DEV_ROOT="$tmp/sim-dev"
+WDM_SYSFS="$tmp/wdm-class"
+USB_SYSFS="$tmp/sim-usb"
+mkdir -p "$DEV_ROOT" "$WDM_SYSFS/cdc-wdm0" "$USB_SYSFS/1-1/iface/usbmisc/cdc-wdm0"
+printf 2c7c >"$USB_SYSFS/1-1/idVendor"
+printf 0620 >"$USB_SYSFS/1-1/idProduct"
+touch "$DEV_ROOT/cdc-wdm0" "$DEV_ROOT/other"
+ln -s "$USB_SYSFS/1-1/iface" "$WDM_SYSFS/cdc-wdm0/device"
+ln -s "$DEV_ROOT/other" "$DEV_ROOT/cdc-wdm1"
+ln -s "$DEV_ROOT/cdc-wdm0" "$DEV_ROOT/selected"
+port_is_character() { [[ $1 == "$DEV_ROOT/cdc-wdm0" ]]; }
+id() { [ "$1" = -u ] && echo 0; }
+SYSTEMCTL="$bin/systemctl"
+SIM_OFF_WAIT=0 SIM_READY_TIMEOUT=2 SIM_POLL_INTERVAL=0.2
+run_sim() { (cmd_sim_recover "$@"); }
+
+# Guards the USB VID/PID ancestry checks and the validation before any calls.
+for ids in '1234 0620' '2c7c 9999'; do
+  read -r vid pid <<<"$ids"
+  printf '%s' "$vid" >"$USB_SYSFS/1-1/idVendor"
+  printf '%s' "$pid" >"$USB_SYSFS/1-1/idProduct"
+  new_scenario illegal-fixed
+  if run_sim --device "$DEV_ROOT/cdc-wdm0" >"$tmp/out" 2>"$tmp/err"; then
+    fail "sim-recover rejects USB identity $ids"
+  else
+    ok "sim-recover rejects USB identity $ids"
+  fi
+  expect_eq "rejected USB identity makes no calls" "$(calls)" ""
+  expect_contains "rejected USB identity explains refusal" "$(cat "$tmp/err")" "invalid cdc-wdm"
+done
+printf 2c7c >"$USB_SYSFS/1-1/idVendor"
+printf 0620 >"$USB_SYSFS/1-1/idProduct"
+# Guards canonical name validation, including a symlink to a different name.
+for bad in "$DEV_ROOT/other" "$DEV_ROOT/cdc-wdm1"; do
+  new_scenario illegal-fixed
+  if run_sim --device "$bad" >"$tmp/out" 2>"$tmp/err"; then
+    fail "sim-recover rejects invalid node $bad"
+  else
+    ok "sim-recover rejects invalid node $bad"
+  fi
+  expect_eq "invalid node makes no calls" "$(calls)" ""
+done
+# Guards the nearest-USB-ancestor rule against a nested foreign device.
+mkdir -p "$USB_SYSFS/1-1/iface/child/iface"
+printf 1234 >"$USB_SYSFS/1-1/iface/child/idVendor"
+printf 9999 >"$USB_SYSFS/1-1/iface/child/idProduct"
+ln -sfn "$USB_SYSFS/1-1/iface/child/iface" "$WDM_SYSFS/cdc-wdm0/device"
+new_scenario illegal-fixed
+if run_sim --device "$DEV_ROOT/cdc-wdm0" >"$tmp/out" 2>"$tmp/err"; then
+  fail "sim-recover rejects nested foreign USB device"
+else
+  ok "sim-recover rejects nested foreign USB device"
+fi
+expect_eq "nested foreign device makes no calls" "$(calls)" ""
+ln -sfn "$USB_SYSFS/1-1/iface" "$WDM_SYSFS/cdc-wdm0/device"
+# Guards default selection and canonical path use for a valid Quectel node.
+new_scenario ready
+if run_sim >"$tmp/out" 2>"$tmp/err"; then
+  ok "sim-recover accepts the default Quectel node"
+else
+  fail "sim-recover accepts the default Quectel node" "$(cat "$tmp/err")"
+fi
+expect_contains "default selection uses the canonical node" "$(calls)" "-d $DEV_ROOT/cdc-wdm0"
+
 # Already ready: say so, change nothing, leave ModemManager alone.
 new_scenario ready
 set +e
-out=$("$TOOL" sim-recover --device /dev/fake-wdm 2>"$tmp/err")
+out=$(run_sim --device "$DEV_ROOT/selected" 2>"$tmp/err")
 code=$?
 set -e
 expect_eq "sim-recover on a ready SIM exits 0" "$code" 0
@@ -1198,19 +1263,19 @@ esac
 # Wedged, fixed by a power cycle.
 new_scenario illegal-fixed
 set +e
-out=$("$TOOL" sim-recover --device /dev/fake-wdm 2>"$tmp/err")
+out=$(run_sim --device "$DEV_ROOT/selected" 2>"$tmp/err")
 code=$?
 set -e
 expect_eq "sim-recover on a wedged SIM exits 0" "$code" 0
 expect_eq "sim-recover reports recovered" "$out" "sim-recover: recovered"
 expect_eq "sim-recover stops MM, cycles the SIM, polls, starts MM" \
-  "$(calls | sed 's/ -p -d \/dev\/fake-wdm//g; s/ -d \/dev\/fake-wdm//g; s/systemctl is-active --quiet ModemManager|//')" \
+  "$(calls | sed "s| -p -d $DEV_ROOT/cdc-wdm0||g; s| -d $DEV_ROOT/cdc-wdm0||g; s#systemctl is-active --quiet ModemManager|##g")" \
   "qmicli --uim-get-card-status|systemctl stop ModemManager|qmicli --uim-sim-power-off=1|qmicli --uim-sim-power-on=1|qmicli --uim-get-card-status|systemctl start ModemManager|"
 
 # Wedged and a power cycle does not help: fail loudly, still hand MM back.
 new_scenario never
 set +e
-out=$("$TOOL" sim-recover --device /dev/fake-wdm 2>"$tmp/err")
+out=$(run_sim --device "$DEV_ROOT/selected" 2>"$tmp/err")
 code=$?
 set -e
 expect_eq "sim-recover exits 1 when the SIM never becomes ready" "$code" 1
@@ -1222,7 +1287,7 @@ expect_contains "ModemManager is started again after a failure" "$(calls)" "syst
 new_scenario illegal-fixed
 export FAKE_QMI_FAIL_OFF=1
 set +e
-out=$("$TOOL" sim-recover --device /dev/fake-wdm 2>"$tmp/err")
+out=$(run_sim --device "$DEV_ROOT/selected" 2>"$tmp/err")
 code=$?
 set -e
 expect_eq "sim-recover exits 1 when power-off fails" "$code" 1
@@ -1233,8 +1298,9 @@ expect_contains "ModemManager is started again after a power-off error" "$(calls
 mkdir -p "$tmp/real/4-4/4-4:1.4/usbmisc/cdc-wdm0" "$tmp/devices2"
 ln -s "$tmp/real/4-4" "$tmp/devices2/4-4"
 expect_eq "device_wdm follows the symlinked device directory" \
-  "$(device_wdm "$tmp/devices2/4-4")" "/dev/cdc-wdm0"
+  "$(device_wdm "$tmp/devices2/4-4")" "$DEV_ROOT/cdc-wdm0"
 
+unset -f id port_is_character
 PATH=$OLD_PATH
 unset FAKE_QMI_SCENARIO FAKE_QMI_FAIL_OFF
 
