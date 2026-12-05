@@ -676,14 +676,26 @@ expect_not_called "hook retry: the late modem stops the climb before rung 2" "mm
 # of the tool, never at the source tree or anything under $HOME. The tests stand
 # in for "root" with the current user by reassigning ROOT_UID/ROOT_GID, and for
 # /usr with directories under $tmp.
-export SLEEP_HOOK_DIR="$tmp/sleep" LIBEXEC_DIR="$tmp/libexec"
+# Model the system-owned chain above the test sandbox; keep every sandbox
+# component real so mode changes exercise the ancestry walk.
+export Q38_SANDBOX="$tmp"
+cat >"$tmp/q38-find" <<'FIND'
+#!/bin/sh
+case $1 in
+  "$Q38_SANDBOX"|"$Q38_SANDBOX"/*) exec /usr/bin/find "$@" ;;
+  *) if [ "$3" = 0 ] && [ "$5" = d ] && [ "$7" != 99999 ]; then printf '%s\n' "$1"; else exec /usr/bin/find "$@"; fi ;;
+esac
+FIND
+chmod +x "$tmp/q38-find"
+find() { "$tmp/q38-find" "$@"; }
+export SLEEP_HOOK_DIR="$tmp/chain/sleep" LIBEXEC_DIR="$tmp/chain/libexec"
 ROOT_UID=$(id -u)
 ROOT_GID=$(id -g)
 export QUECTEL_LOCK_DIR="$tmp/run"
 LOCK_DIR="$QUECTEL_LOCK_DIR"
 LOCK_FILE="$LOCK_DIR/quectel-usbnet-recover.lock"
 mkdir -p "$SLEEP_HOOK_DIR" "$LIBEXEC_DIR" "$LOCK_DIR"
-chmod 755 "$SLEEP_HOOK_DIR" "$LIBEXEC_DIR" "$LOCK_DIR"
+chmod 755 "$tmp/chain" "$SLEEP_HOOK_DIR" "$LIBEXEC_DIR" "$LOCK_DIR"
 installed_files() { find "$SLEEP_HOOK_DIR" "$LIBEXEC_DIR" -mindepth 1; }
 set +e
 out=$(cmd_install_resume_hook --dry-run --tool "$HOME/src/quectel-usbnet/quectel-usbnet" 2>&1)
@@ -759,13 +771,16 @@ cat >"$hooktool" <<'HT'
 echo "hook ran: $*" | tee -a "$HOOK_LOG"
 HT
 chmod 755 "$hooktool"
-export HOOK_LOG="$tmp/hook.log" RUN_ARGS="$tmp/run-args"
+export HOOK_LOG="$tmp/hook.log" RUN_ARGS="$tmp/run-args" RUN_STATUS="$tmp/run-status"
 cat >"$tmp/systemd-run" <<'RUN'
 #!/bin/sh
 printf '%s\n' "$@" >"$RUN_ARGS"
 while [ "$1" != -- ]; do shift; done
 shift
 "$@"
+status=$?
+printf '%s\n' "$status" >"$RUN_STATUS"
+exit "$status"
 RUN
 chmod +x "$tmp/systemd-run"
 cat >"$tmp/logger" <<'LOGGER'
@@ -776,6 +791,7 @@ chmod +x "$tmp/logger"
 prepare_test_hook() {
   sed -e "s|/usr/bin/systemd-run|$tmp/systemd-run|g" \
     -e "s|/usr/bin/logger|$tmp/logger|g" \
+    -e "s|find \"|$tmp/q38-find \"|g" \
     -e "s|/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin|/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOOK_LOG=$HOOK_LOG RELEASE=${RELEASE:-$tmp/release}|" \
     -e 's/ quectel-usbnet-resume 5 / quectel-usbnet-resume 0 /' "$hook" >"$tmp/test-hook"
   chmod +x "$tmp/test-hook"
@@ -790,7 +806,7 @@ expect_eq "the copy is mode 0755" "$(stat -c %a "$copy")" 755
 expect_eq "the copy is the given source" "$(cat "$copy")" "$(cat "$hooktool")"
 hook_text=$(cat "$hook")
 if [[ $hook_text == *QUECTEL_RESUME_* ]]; then fail "generated hook has no resume environment overrides"; else ok "generated hook has no resume environment overrides"; fi
-expect_contains "the hook runs only the root-owned copy" "$hook_text" "tool=\"$copy\""
+expect_contains "the hook runs only the root-owned copy" "$hook_text" "tool='$copy'"
 for bad in "$hooktool" "$HOME" "$HERE" "$TOOL"; do
   if [[ $hook_text == *"$bad"* ]]; then
     fail "the hook never names a source or user path" "found '$bad'"
@@ -805,6 +821,29 @@ chmod 755 "$hooktool"
 expect_contains "the hook is time limited" "$hook_text" "timeout"
 if printf '%s\n' "$hook_text" | grep -Eq '(^|[[:space:]])&[[:space:]]*$'; then fail "the hook has no bare background operator"; else ok "the hook has no bare background operator"; fi
 
+# Each mode mutation guards the loop that checks grandparents, not just parents.
+chmod 775 "$tmp/chain"
+if (cmd_install_resume_hook --tool "$hooktool") >/dev/null 2>&1; then fail "install refuses group-writable grandparent"; else ok "install refuses group-writable grandparent"; fi
+prepare_test_hook
+: >"$HOOK_LOG"
+"$tmp/test-hook" post suspend >/dev/null
+expect_eq "hook refuses group-writable grandparent" "$(cat "$HOOK_LOG")" ""
+chmod 757 "$tmp/chain"
+if (cmd_install_resume_hook --tool "$hooktool") >/dev/null 2>&1; then fail "install refuses other-writable grandparent"; else ok "install refuses other-writable grandparent"; fi
+chmod 755 "$tmp/chain"
+if ancestry_safe "$copy" f; then ok "clean ancestry passes"; else fail "clean ancestry passes"; fi
+# Change the ancestor at the delay seam, after the outer check.
+cat >"$tmp/q38-sleep" <<'SLEEP'
+#!/bin/sh
+chmod 775 "$Q38_SANDBOX/chain"
+SLEEP
+chmod +x "$tmp/q38-sleep"
+sed -i "s|sleep \"\$1\"|$tmp/q38-sleep \"\$1\"|" "$tmp/test-hook"
+out=$("$tmp/test-hook" post suspend 2>&1)
+expect_contains "post-delay unsafe ancestry is logged" "$out" "ancestry is unsafe"
+expect_eq "post-delay check refuses execution" "$(cat "$HOOK_LOG")" ""
+expect_eq "post-delay unit exits nonzero" "$(cat "$RUN_STATUS")" 1
+chmod 755 "$tmp/chain"
 prepare_test_hook
 "$tmp/test-hook" pre suspend
 sleep 0.5
@@ -949,7 +988,7 @@ expect_eq "the hook refuses a symlinked copy" "$(cat "$HOOK_LOG")" ""
 rm -f "$copy"
 mv "$copy.real" "$copy"
 # the stand-in owner is the current user; a different owner is refused too
-sed -i "s/-user $ROOT_UID /-user 99999 /" "$tmp/test-hook"
+sed -i "s/ROOT_UID=$ROOT_UID/ROOT_UID=99999/g" "$tmp/test-hook"
 "$tmp/test-hook" post suspend
 sleep 0.5
 expect_eq "the hook refuses a copy with the wrong owner" "$(cat "$HOOK_LOG")" ""
@@ -1067,6 +1106,8 @@ rm -f "$hook" "$copy"
 out=$(TEST_ROOT=no cmd_uninstall_resume_hook 2>&1)
 expect_contains "uninstall without root re-executes through a privilege helper" "$out" "REEXEC"
 
+unset -f find
+unset Q38_SANDBOX
 unset NMCLI MMCLI SYSTEMCTL USB_DRIVERS USB_SYSFS RECOVER_SLEEP RECOVER_MM_WAIT RECOVER_NM_WAIT SLEEP_HOOK_DIR LIBEXEC_DIR
 unset -f is_root reexec_root sysfs_write at_cmd find_at_port
 # Put the real implementations back for the command-line checks below.
