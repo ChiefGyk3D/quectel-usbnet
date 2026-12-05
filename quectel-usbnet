@@ -464,7 +464,7 @@ status_hook_lines() {
   mine=$(file_sha256 "$self" || true)
   if hook_is_ours "$hook"; then
     say "resume hook:   installed ($hook)"
-    if ! grep -qF -- "--from-hook" "$hook" || ! grep -qF -- "flock" "$hook"; then
+    if ! grep -qF -- "--from-hook" "$hook" || grep -qF -- "flock -n 9" "$hook"; then
       say "               old hook: it lacks --from-hook or the single-flight lock; run: sudo quectel-usbnet install-resume-hook"
     fi
     if [ -f "$copy" ] && [ ! -L "$copy" ]; then
@@ -879,6 +879,12 @@ rc_rung5() {
     "$SYSTEMCTL" start ModemManager || true
     return 1
   fi
+  if ! validate_port "$port" "$dev"; then
+    say "    refusing AT reset: port no longer validates for the selected USB device"
+    "$SYSTEMCTL" start ModemManager || true
+    return 1
+  fi
+  port=$VALIDATED_PORT
   say "    AT port $port: sending AT+CFUN=1,1"
   at_cmd "$port" 'AT+CFUN=1,1' >/dev/null || true
   rc_pause 5
@@ -951,7 +957,7 @@ recover_hook_loop() {
   return 1
 }
 
-cmd_recover() {
+cmd_recover() (
   local dry=false yes=false hook=false from=1 args=()
   while [ $# -gt 0 ]; do
     case $1 in
@@ -984,6 +990,26 @@ cmd_recover() {
   if $dry; then
     recover_dry_run
     return 0
+  fi
+
+  if is_root; then
+    if ! command -v flock >/dev/null 2>&1 || ! root_safe "$LOCK_DIR" d || [ -L "$LOCK_FILE" ] || { [ -e "$LOCK_FILE" ] && [ -z "$(find "$LOCK_FILE" -maxdepth 0 -type f -user "$ROOT_UID" ! -perm /077 2>/dev/null)" ]; }; then
+      say "refusing recovery: flock is missing or $LOCK_FILE is not a private root-owned file in a root-owned directory"
+      return 1
+    fi
+    umask 077
+    if ! { exec 9>>"$LOCK_FILE"; } 2>/dev/null || [ -L "$LOCK_FILE" ] || [ -z "$(find "$LOCK_FILE" -maxdepth 0 -type f -user "$ROOT_UID" ! -perm /077 2>/dev/null)" ] || [ "$(stat -Lc '%d:%i' /proc/self/fd/9)" != "$(stat -c '%d:%i' "$LOCK_FILE")" ]; then
+      say "refusing recovery: lock file failed verification"
+      return 1
+    fi
+    if ! flock -n 9; then
+      if $hook; then
+        say "recovery already running; this resume does nothing"
+        return 0
+      fi
+      say "recovery already running; refusing this recovery"
+      return 1
+    fi
   fi
 
   if $hook; then
@@ -1040,7 +1066,7 @@ cmd_recover() {
   say "not recovered. Run 'quectel-usbnet status' and see the journal (journalctl -b -u ModemManager)."
   say "If lsusb no longer lists $QUECTEL_VID:$RECOVER_PID, only a power cycle (full shutdown) is left."
   return 1
-}
+)
 
 # --- the opt-in resume hook ---------------------------------------------------
 
@@ -1061,7 +1087,6 @@ export PATH
 # 300 second limit and logs to the journal (tag quectel-usbnet). It passes
 # --from-hook: after a resume no cellular session exists to protect. Remove the file to turn it off.
 tool='$quoted_tool'
-lock="$LOCK_FILE"
 log() { /usr/bin/logger -t quectel-usbnet; }
 ROOT_UID=$ROOT_UID
 $(declare -f root_safe ancestry_safe)
@@ -1073,10 +1098,6 @@ case "\$1" in
       echo "refusing to run \$tool: its file or directory ancestry is unsafe" | log
       exit 0
     fi
-    if ! command -v flock >/dev/null 2>&1 || ! safe "\${lock%/*}" d || [ -L "\$lock" ] || { [ -e "\$lock" ] && ! private "\$lock"; }; then
-      echo "refusing to run: flock is missing or \$lock is not a private root-owned file in a root-owned directory" | log
-      exit 0
-    fi
     runner="/usr/bin/systemd-run"
     if [ ! -x "\$runner" ]; then
       echo "refusing to run: systemd-run is missing" | log
@@ -1085,12 +1106,6 @@ case "\$1" in
     # Pass values as positional parameters, not shell source.
     if ! "\$runner" --no-block --collect --quiet --unit=quectel-usbnet-resume --property=RuntimeMaxSec=330 -- /bin/sh -c '
       sleep "\$1"
-      umask 077
-      exec 9>>"\$2"
-      if ! flock -n 9; then
-        echo "recovery already running; this resume does nothing" | /usr/bin/logger -t quectel-usbnet
-        exit 0
-      fi
       ROOT_UID=$ROOT_UID
 $(declare -f root_safe ancestry_safe)
       if ! ancestry_safe "\$3" f; then
@@ -1375,6 +1390,8 @@ cmd_set() {
     return 0
   fi
 
+  validate_port "$port" "$dev" || die "refusing usbnet change: port no longer validates for the selected USB device"
+  port=$VALIDATED_PORT
   say "setting usbnet $value ($target)"
   local reply readback
   reply=$(at_cmd "$port" "AT+QCFG=\"usbnet\",$value") || die "cannot talk to $port"
@@ -1383,6 +1400,8 @@ cmd_set() {
   readback=$(printf '%s' "$reply" | parse_usbnet)
   [ "$readback" = "$value" ] || die "mode did not stick (reads back as '$readback')"
 
+  validate_port "$port" "$dev" || die "refusing AT reset: port no longer validates for the selected USB device"
+  port=$VALIDATED_PORT
   say "resetting the modem (AT+CFUN=1,1)"
   at_cmd "$port" 'AT+CFUN=1,1' >/dev/null || true
 
