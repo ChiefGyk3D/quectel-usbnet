@@ -36,7 +36,7 @@ secure_environment() {
   unset BASH_ENV ENV CDPATH GLOBIGNORE
   while IFS= read -r name; do
     case $name in
-      QUECTEL_* | RECOVER_* | USB_SYSFS | USB_DRIVERS | DEV_ROOT | TTY_SYSFS | MMCLI | NMCLI | SYSTEMCTL | SLEEP_HOOK_DIR | LIBEXEC_DIR)
+      QUECTEL_* | RECOVER_* | USB_SYSFS | USB_DRIVERS | DEV_ROOT | TTY_SYSFS | WDM_SYSFS | MMCLI | NMCLI | SYSTEMCTL | SLEEP_HOOK_DIR | LIBEXEC_DIR)
         unset "$name"
         ;;
     esac
@@ -76,6 +76,7 @@ RECOVER_PID="0620"
 USB_SYSFS=${USB_SYSFS:-/sys/bus/usb/devices}
 DEV_ROOT=${DEV_ROOT:-/dev}
 TTY_SYSFS=${TTY_SYSFS:-/sys/class/tty}
+WDM_SYSFS=${WDM_SYSFS:-/sys/class/usbmisc}
 USB_DRIVERS=${USB_DRIVERS:-/sys/bus/usb/drivers}
 MMCLI=${MMCLI:-mmcli}
 SYSTEMCTL=${SYSTEMCTL:-systemctl}
@@ -242,6 +243,27 @@ validate_port() {
   VALIDATED_PORT=$canonical
 }
 
+# Validate the nearest USB device behind a cdc-wdm class device.
+validate_wdm() {
+  local path=$1 canonical name ancestor
+  canonical=$(readlink -e -- "$path") || return 1
+  [[ $canonical =~ ^${DEV_ROOT}/cdc-wdm[0-9]+$ ]] || return 1
+  port_is_character "$canonical" || return 1
+  name=${canonical##*/}
+  ancestor=$(readlink -e -- "$WDM_SYSFS/$name/device") || return 1
+  while [ "$ancestor" != / ]; do
+    if [ -e "$ancestor/idVendor" ]; then
+      [ "$(cat "$ancestor/idVendor" 2>/dev/null)" = "$QUECTEL_VID" ] || return 1
+      [ "$(cat "$ancestor/idProduct" 2>/dev/null)" = "$RECOVER_PID" ] || return 1
+      VALIDATED_WDM=$canonical
+      return 0
+    fi
+    ancestor=${ancestor%/*}
+    [ -n "$ancestor" ] || ancestor=/
+  done
+  return 1
+}
+
 # The network driver bound to any interface of a USB device, or nothing.
 bound_net_driver() {
   local dev=$1 iface drv
@@ -299,7 +321,7 @@ device_ttys() {
 # trap as device_ttys: without -L, find prints nothing.
 device_wdm() {
   find -L "$1" -maxdepth 3 -name 'cdc-wdm*' 2>/dev/null | sort | while read -r n; do
-    echo "/dev/$(basename "$n")"
+    echo "$DEV_ROOT/$(basename "$n")"
   done
 }
 
@@ -1024,7 +1046,8 @@ cmd_recover() {
 # copy of this tool and refuse to run it if anything could have edited it.
 # The owner is baked in at install time; commands and timing are fixed.
 hook_text() {
-  local tool=$1
+  local tool=$1 quoted_tool
+  quoted_tool=$(printf '%s' "$tool" | sed "s/'/'\\\\''/g")
   cat <<EOF
 #!/bin/sh
 $HOOK_MARK
@@ -1035,15 +1058,17 @@ export PATH
 # so recovery survives that service exiting and does not delay resume. It has a
 # 300 second limit and logs to the journal (tag quectel-usbnet). It passes
 # --from-hook: after a resume no cellular session exists to protect. Remove the file to turn it off.
-tool="$tool"
+tool='$quoted_tool'
 lock="$LOCK_FILE"
 log() { /usr/bin/logger -t quectel-usbnet; }
-safe() { [ -n "\$(find "\$1" -maxdepth 0 -type "\$2" -user $ROOT_UID ! -perm /022 2>/dev/null)" ]; }
+ROOT_UID=$ROOT_UID
+$(declare -f root_safe ancestry_safe)
+safe() { root_safe "\$1" "\$2"; }
 private() { [ -n "\$(find "\$1" -maxdepth 0 -type f -user $ROOT_UID ! -perm /077 2>/dev/null)" ]; }
 case "\$1" in
   post)
-    if ! { safe "\$tool" f && safe "\${tool%/*}" d; }; then
-      echo "refusing to run \$tool: it is not a root-owned regular file in a root-owned directory that only root can write" | log
+    if ! { ancestry_safe "\$tool" f; }; then
+      echo "refusing to run \$tool: its file or directory ancestry is unsafe" | log
       exit 0
     fi
     if ! command -v flock >/dev/null 2>&1 || ! safe "\${lock%/*}" d || [ -L "\$lock" ] || { [ -e "\$lock" ] && ! private "\$lock"; }; then
@@ -1064,6 +1089,12 @@ case "\$1" in
         echo "recovery already running; this resume does nothing" | /usr/bin/logger -t quectel-usbnet
         exit 0
       fi
+      ROOT_UID=$ROOT_UID
+$(declare -f root_safe ancestry_safe)
+      if ! ancestry_safe "\$3" f; then
+        echo "refusing to run \$3: its file or directory ancestry is unsafe" | /usr/bin/logger -t quectel-usbnet
+        exit 1
+      fi
       timeout 300 /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/bash "\$3" recover --from-hook 2>&1 | /usr/bin/logger -t quectel-usbnet
     ' quectel-usbnet-resume 5 "\$lock" "\$tool"; then
       echo "could not start the recovery unit (systemd-run failed; an earlier recovery may still be running)" | log
@@ -1079,6 +1110,30 @@ EOF
 root_safe() {
   [ -n "$(find "$1" -maxdepth 0 -type "$2" -user "$ROOT_UID" ! -perm /022 2>/dev/null)" ]
 }
+
+# Reject symlinks, non-canonical paths, and any unsafe component through /.
+ancestry_safe() (
+  path=$1
+  kind=$2
+  [ "$(readlink -e -- "$path")" = "$path" ] || return 1
+  root_safe "$path" "$kind" || return 1
+  while [ "$path" != / ]; do
+    path=${path%/*}
+    [ -n "$path" ] || path=/
+    root_safe "$path" d || return 1
+  done
+)
+
+# Check before creating missing directories, so creation cannot follow an unsafe parent.
+safe_existing_ancestor() (
+  path=$1
+  [ "$(readlink -m -- "$path")" = "$path" ] || return 1
+  while [ ! -e "$path" ]; do
+    path=${path%/*}
+    [ -n "$path" ] || path=/
+  done
+  ancestry_safe "$path" d
+)
 
 hook_is_ours() {
   [ -f "$1" ] && [ ! -L "$1" ] && grep -qF "$HOOK_MARK" "$1"
@@ -1175,16 +1230,24 @@ cmd_install_resume_hook() {
     return $?
   fi
   # Everything is checked before anything is written.
+  safe_existing_ancestor "$LIBEXEC_DIR" || die "$LIBEXEC_DIR is not safe: directory ancestry must be root-owned, not group/other-writable, and contain no symlinks"
+  safe_existing_ancestor "$SLEEP_HOOK_DIR" || die "$SLEEP_HOOK_DIR is not safe: directory ancestry must be root-owned, not group/other-writable, and contain no symlinks"
   if [ -e "$target" ] || [ -L "$target" ]; then
     hook_is_ours "$target" || die "$target exists and was not written by quectel-usbnet; not overwriting it"
   fi
   if { [ -e "$copy" ] || [ -L "$copy" ]; } && ! hook_is_ours "$target" && ! copy_has_header "$copy"; then
     die "$copy exists and was not written by quectel-usbnet; not overwriting it"
   fi
+  if [ -e "$target" ] || [ -L "$target" ]; then
+    ancestry_safe "$target" f || die "$target is not safe: hook file or directory ancestry is unsafe"
+  fi
+  if [ -e "$copy" ] || [ -L "$copy" ]; then
+    ancestry_safe "$copy" f || die "$copy is not safe: tool file or directory ancestry is unsafe"
+  fi
   [ -d "$LIBEXEC_DIR" ] || install -d -m 0755 -o "$ROOT_UID" -g "$ROOT_GID" "$LIBEXEC_DIR"
   mkdir -p "$SLEEP_HOOK_DIR"
-  root_safe "$LIBEXEC_DIR" d || die "$LIBEXEC_DIR is not safe: it must be a directory owned by root that group and others cannot write"
-  root_safe "$SLEEP_HOOK_DIR" d || die "$SLEEP_HOOK_DIR is not safe: it must be a directory owned by root that group and others cannot write"
+  ancestry_safe "$LIBEXEC_DIR" d || die "$LIBEXEC_DIR is not safe: directory ancestry must be root-owned, not group/other-writable, and contain no symlinks"
+  ancestry_safe "$SLEEP_HOOK_DIR" d || die "$SLEEP_HOOK_DIR is not safe: directory ancestry must be root-owned, not group/other-writable, and contain no symlinks"
   if [[ ${SUDO_UID:-} =~ ^[0-9]+$ ]] && [[ ${SUDO_UID} =~ [1-9] ]]; then
     invoking_uid=$SUDO_UID
   elif [[ ${PKEXEC_UID:-} =~ ^[0-9]+$ ]] && [[ ${PKEXEC_UID} =~ [1-9] ]]; then
@@ -1386,6 +1449,9 @@ cmd_sim_recover() {
     [ "${#devs[@]}" -eq 1 ] || sim_fail "more than one cdc-wdm node; pass --device /dev/cdc-wdmN"
     wdm=${devs[0]}
   fi
+
+  validate_wdm "$wdm" || sim_fail "invalid cdc-wdm device or not a $QUECTEL_VID:$RECOVER_PID USB device: $wdm"
+  wdm=$VALIDATED_WDM
 
   state=$(sim_app_state "$wdm")
   [ -n "$state" ] || sim_fail "could not read the USIM state from $wdm"
