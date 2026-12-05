@@ -1047,7 +1047,7 @@ cmd_recover() {
 # The owner is baked in at install time; commands and timing are fixed.
 hook_text() {
   local tool=$1 quoted_tool
-  quoted_tool=$(printf "%s" "$tool" | sed "s/'/'\\''/g")
+  quoted_tool=$(printf '%s' "$tool" | sed "s/'/'\\\\''/g")
   cat <<EOF
 #!/bin/sh
 $HOOK_MARK

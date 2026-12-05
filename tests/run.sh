@@ -806,6 +806,11 @@ expect_eq "the copy is mode 0755" "$(stat -c %a "$copy")" 755
 expect_eq "the copy is the given source" "$(cat "$copy")" "$(cat "$hooktool")"
 hook_text=$(cat "$hook")
 if [[ $hook_text == *QUECTEL_RESUME_* ]]; then fail "generated hook has no resume environment overrides"; else ok "generated hook has no resume environment overrides"; fi
+quote_hook=$tmp/quote-hook.sh
+hook_text "/tmp/a'b c" >"$quote_hook"
+if sh -n "$quote_hook" 2>/dev/null; then ok "a tool path with an apostrophe still gives a valid hook"; else fail "a tool path with an apostrophe still gives a valid hook"; fi
+quoted_value=$(sed -n "s/^tool=//p" "$quote_hook" | head -1)
+if [ "$(sh -c "eval \"printf %s \$1\"" _ "$quoted_value")" = "/tmp/a'b c" ]; then ok "the quoted tool path round-trips"; else fail "the quoted tool path round-trips"; fi
 expect_contains "the hook runs only the root-owned copy" "$hook_text" "tool='$copy'"
 for bad in "$hooktool" "$HOME" "$HERE" "$TOOL"; do
   if [[ $hook_text == *"$bad"* ]]; then
