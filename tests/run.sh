@@ -44,11 +44,11 @@ source "$TOOL"
 
 # Privileged initialization is callable in this unprivileged test process.
 secure_result=$(
-  export MMCLI=/tmp/unsafe USB_SYSFS=/tmp/unsafe RECOVER_SLEEP=/tmp/unsafe XDG_RUNTIME_DIR=/tmp/unsafe
+  export MMCLI=/tmp/unsafe USB_SYSFS=/tmp/unsafe RECOVER_SLEEP=/tmp/unsafe XDG_RUNTIME_DIR=/tmp/unsafe QUECTEL_CGROUP_FILE=/tmp/unsafe
   secure_environment
-  printf '%s|%s|%s|%s' "$MMCLI" "${USB_SYSFS-unset}" "${RECOVER_SLEEP-unset}" "$XDG_RUNTIME_DIR"
+  printf '%s|%s|%s|%s|%s' "$MMCLI" "${USB_SYSFS-unset}" "${RECOVER_SLEEP-unset}" "$XDG_RUNTIME_DIR" "${QUECTEL_CGROUP_FILE-unset}"
 )
-expect_eq "privileged environment ignores command and path overrides" "$secure_result" '/usr/bin/mmcli|unset|/usr/bin/sleep|/run/user/0'
+expect_eq "privileged environment ignores command and path overrides" "$secure_result" '/usr/bin/mmcli|unset|/usr/bin/sleep|/run/user/0|unset'
 
 root_result=$(MMCLI=/tmp/unsafe bash -c 'source <(sed "s/\[ \"\$EUID\" -eq 0 \]/[ 0 -eq 0 ]/" "$1"); printf "%s" "$MMCLI"' _ "$TOOL")
 expect_eq "root entry ignores command overrides" "$root_result" '/usr/bin/mmcli'
@@ -270,6 +270,18 @@ echo 0125 >"$USB_SYSFS/3-1/idProduct"
 echo 8087 >"$USB_SYSFS/1-1/idVendor"
 echo 0a2b >"$USB_SYSFS/1-1/idProduct"
 
+QUECTEL_CGROUP_FILE="$tmp/cgroup"
+printf '%s\n' '0::/system.slice/quectel-usbnet-resume.service' >"$QUECTEL_CGROUP_FILE"
+ROOT_UID=$(id -u)
+LOCK_DIR="$tmp/recover-lock"
+LOCK_FILE="$LOCK_DIR/quectel-usbnet-recover.lock"
+mkdir -p "$LOCK_DIR"
+chmod 755 "$LOCK_DIR"
+eval "$(declare -f validate_port | sed '1s/validate_port/validate_port_real/')"
+validate_port() {
+  VALIDATED_PORT=$1
+  return 0
+}
 is_root() { [ "${TEST_ROOT:-yes}" = yes ]; }
 reexec_root() { echo "REEXEC $*"; }
 sysfs_write() {
@@ -307,6 +319,69 @@ expect_not_called() {
   if [[ $(calls) == *"$2"* ]]; then fail "$1" "'$2' was called: $(calls)"; else ok "$1"; fi
 }
 
+scenario none listed
+: >"$LOCK_FILE"
+chmod 600 "$LOCK_FILE"
+(
+  flock -x 8
+  touch "$tmp/held"
+  while [ ! -e "$tmp/unhold" ]; do sleep 0.1; done
+) 8>"$LOCK_FILE" &
+lock_pid=$!
+for _ in $(seq 1 50); do
+  [ -e "$tmp/held" ] && break
+  sleep 0.1
+done
+run_recover --from 3
+expect_eq "held lock refuses manual recovery" "$code" 1
+expect_contains "held lock explains refusal" "$out" "recovery already running"
+expect_eq "held lock runs no rung" "$(calls)" ""
+run_recover --from-hook
+expect_eq "held lock skips hook successfully" "$code" 0
+expect_contains "held lock reports hook message" "$out" "recovery already running; this resume does nothing"
+touch "$tmp/unhold"
+wait "$lock_pid"
+rm -f "$LOCK_FILE"
+ln -s "$tmp/lock-target" "$LOCK_FILE"
+run_recover --from 3
+expect_eq "symlink lock refuses recovery" "$code" 1
+expect_eq "symlink lock runs no rung" "$(calls)" ""
+rm -f "$LOCK_FILE"
+: >"$LOCK_FILE"
+chmod 644 "$LOCK_FILE"
+run_recover --from 3
+expect_eq "public lock refuses recovery" "$code" 1
+rm -f "$LOCK_FILE"
+: >"$LOCK_FILE"
+chmod 600 "$LOCK_FILE"
+eval "$(declare -f root_safe | sed '1s/root_safe/root_safe_original/')"
+root_safe() { [ "$1" = "$LOCK_DIR" ] || root_safe_original "$@"; }
+ROOT_UID=99999
+run_recover --from 3
+expect_eq "foreign lock owner refuses recovery" "$code" 1
+ROOT_UID=$(id -u)
+unset -f root_safe
+eval "$(declare -f root_safe_original | sed '1s/root_safe_original/root_safe/')"
+unset -f root_safe_original
+rm -f "$LOCK_FILE"
+scenario none listed
+(
+  validate_port() { validate_port_real "$@"; }
+  port_is_character() { [ "$1" = "$DEV_ROOT/ttyUSB0" ]; }
+  mkdir -p "$USB_SYSFS/7-2/iface" "$TTY_SYSFS/ttyUSB0"
+  ln -sfn "$USB_SYSFS/7-2/iface" "$TTY_SYSFS/ttyUSB0/device"
+  rm -f "$DEV_ROOT/ttyUSB0"
+  touch "$DEV_ROOT/ttyUSB0"
+  find_at_port() {
+    validate_port "$DEV_ROOT/ttyUSB0" "$1" || return 1
+    rm -f "$DEV_ROOT/ttyUSB0"
+    ln -s /etc/passwd "$DEV_ROOT/ttyUSB0"
+    echo "$DEV_ROOT/ttyUSB0"
+  }
+  run_recover --from 5 --yes
+  expect_contains "changed port refuses AT reset" "$out" "port no longer validates"
+  expect_not_called "changed port sends no state-changing AT" "at_cmd AT+CFUN"
+)
 scenario none listed
 touch "$STATE/healthy"
 run_recover
@@ -643,9 +718,23 @@ run_recover --from-hook </dev/null
 expect_eq "hook mode stops at the first rung that heals: exit 0" "$code" 0
 expect_not_called "hook mode does not climb past a healing rung" "sysfs_write"
 expect_not_called "hook mode does not reset the modem when a lower rung heals" "at_cmd"
+# Guards the root and exact unit-cgroup check before dry-run or any rung.
+scenario none listed
+printf '%s\n' '0::/system.slice/not-quectel-usbnet-resume.service' >"$QUECTEL_CGROUP_FILE"
+for args in '--from-hook' '--from-hook --from 5' '--from-hook --dry-run'; do
+  # Intentional word splitting supplies the individual options.
+  # shellcheck disable=SC2086
+  run_recover $args
+  expect_eq "outside hook unit ($args) is refused" "$code" 1
+  expect_contains "outside hook unit ($args) explains refusal" "$out" "requires root in the quectel-usbnet-resume.service cgroup"
+  expect_eq "outside hook unit ($args) runs no rung" "$(calls)" ""
+done
+printf '%s\n' '0::/system.slice/quectel-usbnet-resume.service' >"$QUECTEL_CGROUP_FILE"
 scenario none listed
 TEST_ROOT=no run_recover --from-hook
-expect_contains "hook mode without root re-executes with the hook flag" "$out" "REEXEC recover --from-hook"
+expect_eq "non-root hook mode is refused" "$code" 1
+expect_contains "non-root hook mode explains refusal" "$out" "requires root in the quectel-usbnet-resume.service cgroup"
+expect_eq "non-root hook mode runs no rung" "$(calls)" ""
 # Bounded retry: the cap and the deadline stop the climb.
 scenario none
 RECOVER_HOOK_ITER=2 run_recover --from-hook </dev/null
@@ -792,7 +881,7 @@ prepare_test_hook() {
   sed -e "s|/usr/bin/systemd-run|$tmp/systemd-run|g" \
     -e "s|/usr/bin/logger|$tmp/logger|g" \
     -e "s|find \"|$tmp/q38-find \"|g" \
-    -e "s|/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin|/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOOK_LOG=$HOOK_LOG RELEASE=${RELEASE:-$tmp/release}|" \
+    -e "s|/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin|/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOOK_LOG=$HOOK_LOG RELEASE=${RELEASE:-$tmp/release} TEST_LOCK=$LOCK_FILE|" \
     -e 's/ quectel-usbnet-resume 5 / quectel-usbnet-resume 0 /' "$hook" >"$tmp/test-hook"
   chmod +x "$tmp/test-hook"
 }
@@ -894,6 +983,12 @@ blocktool="$source_test_dir/blocktool"
 cat >"$blocktool" <<'BT'
 #!/bin/sh
 # quectel-usbnet: read or change the USB network mode
+umask 077
+exec 9>>"$TEST_LOCK"
+if ! flock -n 9; then
+  echo "recovery already running; this resume does nothing"
+  exit 0
+fi
 echo "recover started: $*" >>"$HOOK_LOG"
 n=0
 while [ ! -e "$RELEASE" ] && [ "$n" -lt 150 ]; do
@@ -945,26 +1040,6 @@ expect_eq "a later resume runs again once the lock is free" "$(grep -c 'recover 
 touch "$RELEASE"
 wait "$hook_pid"
 wait_lock_free || true
-# A lock file others can open, or a symlinked one, is refused.
-rm -f "$LOCK_FILE"
-: >"$LOCK_FILE"
-chmod 0644 "$LOCK_FILE"
-: >"$HOOK_LOG"
-"$tmp/test-hook" post suspend
-sleep 0.5
-expect_eq "a world-readable lock file is refused" "$(grep -c 'recover started' "$HOOK_LOG")" 0
-rm -f "$LOCK_FILE"
-ln -s "$tmp/symlink-target" "$LOCK_FILE"
-"$tmp/test-hook" post suspend
-sleep 0.5
-expect_eq "a symlinked lock file is refused" "$(grep -c 'recover started' "$HOOK_LOG")" 0
-rm -f "$LOCK_FILE"
-ln -s "$tmp/nonexistent-target" "$LOCK_FILE"
-"$tmp/test-hook" post suspend
-sleep 0.5
-expect_eq "a dangling symlinked lock file is refused" "$(grep -c 'recover started' "$HOOK_LOG")" 0
-if [ -e "$tmp/nonexistent-target" ]; then fail "the lock path was not followed to create a file"; else ok "the lock path was not followed to create a file"; fi
-rm -f "$LOCK_FILE" "$tmp/nonexistent-target"
 rm -f "$RELEASE"
 cmd_install_resume_hook --tool "$hooktool" >/dev/null
 prepare_test_hook
