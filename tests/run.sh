@@ -42,6 +42,19 @@ expect_contains() {
 # shellcheck source=quectel-usbnet
 source "$TOOL"
 
+# Privileged initialization is callable in this unprivileged test process.
+secure_result=$(
+  export MMCLI=/tmp/unsafe USB_SYSFS=/tmp/unsafe RECOVER_SLEEP=/tmp/unsafe XDG_RUNTIME_DIR=/tmp/unsafe
+  secure_environment
+  printf '%s|%s|%s|%s' "$MMCLI" "${USB_SYSFS-unset}" "${RECOVER_SLEEP-unset}" "$XDG_RUNTIME_DIR"
+)
+expect_eq "privileged environment ignores command and path overrides" "$secure_result" '/usr/bin/mmcli|unset|/usr/bin/sleep|/run/user/0'
+
+root_result=$(MMCLI=/tmp/unsafe bash -c 'source <(sed "s/\[ \"\$EUID\" -eq 0 \]/[ 0 -eq 0 ]/" "$1"); printf "%s" "$MMCLI"' _ "$TOOL")
+expect_eq "root entry ignores command overrides" "$root_result" '/usr/bin/mmcli'
+entry_result=$(MMCLI=/tmp/unsafe USB_SYSFS=/tmp/unsafe bash -c 'source "$1" recover --from-hook; printf "%s|%s" "$MMCLI" "$USB_SYSFS"' _ "$TOOL")
+expect_eq "hook entry ignores command and root overrides" "$entry_result" '/usr/bin/mmcli|/sys/bus/usb/devices'
+
 # --- mode mapping -----------------------------------------------------------
 expect_eq "qmi maps to 0" "$(mode_to_value qmi)" 0
 expect_eq "rmnet is an alias for qmi" "$(mode_to_value RMNET)" 0
@@ -110,6 +123,53 @@ mkdir -p "$tmp/real/4-4/4-4:1.2/ttyUSB2/tty" "$tmp/real/4-4/4-4:1.3/ttyUSB3/tty"
 ln -s "$tmp/real/4-4" "$tmp/devices/4-4"
 expect_eq "device_ttys follows the symlinked device directory" \
   "$(device_ttys "$tmp/devices/4-4" | xargs -n1 basename | tr '\n' ' ')" "ttyUSB2 ttyUSB3 "
+
+# --- explicit port validation ------------------------------------------------
+DEV_ROOT="$tmp/dev"
+TTY_SYSFS="$tmp/tty-class"
+USB_SYSFS="$tmp/port-usb"
+mkdir -p "$DEV_ROOT" "$TTY_SYSFS/ttyUSB0" "$TTY_SYSFS/ttyUSB1" "$USB_SYSFS/7-2/iface" "$USB_SYSFS/8-1/iface"
+printf 2c7c >"$USB_SYSFS/7-2/idVendor"
+printf 0620 >"$USB_SYSFS/7-2/idProduct"
+printf 2c7c >"$USB_SYSFS/8-1/idVendor"
+printf 0620 >"$USB_SYSFS/8-1/idProduct"
+touch "$DEV_ROOT/ttyUSB0" "$DEV_ROOT/ttyUSB1" "$DEV_ROOT/ttyUSB2"
+ln -s "$USB_SYSFS/7-2/iface" "$TTY_SYSFS/ttyUSB0/device"
+ln -s "$USB_SYSFS/8-1/iface" "$TTY_SYSFS/ttyUSB1/device"
+ln -s /etc/passwd "$DEV_ROOT/ttyUSB3"
+port_is_character() { [[ $1 == "$DEV_ROOT/ttyUSB0" || $1 == "$DEV_ROOT/ttyUSB1" ]]; }
+for bad in /etc/passwd "$DEV_ROOT/ttyUSB3" "$DEV_ROOT/ttyUSB2" "$DEV_ROOT/ttyUSB1"; do
+  if validate_port "$bad" "$USB_SYSFS/7-2" >/dev/null 2>&1; then
+    fail "reject invalid port $bad"
+  else
+    ok "reject invalid port $bad"
+  fi
+done
+if validate_port "$DEV_ROOT/ttyUSB0" "$USB_SYSFS/7-2" >/dev/null 2>&1; then
+  ok "accept selected device port"
+else
+  fail "accept selected device port"
+fi
+# Repoint the original symlink immediately after validation; cmd_set must use
+# the canonical path that passed validation for its AT command.
+ln -s "$DEV_ROOT/ttyUSB0" "$DEV_ROOT/selected"
+(
+  id() { [ "$1" = -u ] && echo 0; }
+  quectel_devices() { echo "$USB_SYSFS/7-2"; }
+  mm_active() { return 1; }
+  at_cmd() {
+    printf '%s' "$1" >"$tmp/validated-port"
+    printf '+QCFG: "usbnet",0\nOK\n'
+  }
+  eval "$(declare -f validate_port | sed '1s/validate_port/validate_port_original/')"
+  validate_port() {
+    validate_port_original "$@" || return 1
+    ln -sfn "$DEV_ROOT/ttyUSB1" "$DEV_ROOT/selected"
+  }
+  cmd_set qmi --port "$DEV_ROOT/selected" >/dev/null
+)
+expect_eq "set uses the validated port after the symlink changes" "$(cat "$tmp/validated-port")" "$DEV_ROOT/ttyUSB0"
+unset -f port_is_character
 
 # --- recover: the escalating ladder, against stub nmcli/mmcli/systemctl -------
 # Every external command goes through a seam (NMCLI, MMCLI, SYSTEMCTL, USB_SYSFS,
@@ -641,22 +701,85 @@ expect_eq "no other command installs a hook or a copy" \
     installed_files
   )" ""
 
-hooktool="$tmp/hooktool"
+# Exercise source checks, including the root-owned sticky /tmp ancestor.
+sticky_source_dir=$(mktemp -d /tmp/q38-source.XXXXXX)
+printf 'safe source\n' >"$sticky_source_dir/tool"
+chmod 644 "$sticky_source_dir/tool"
+source_root_uid=$(stat -c %u /)
+source_user_uid=$(id -u)
+for parent_mode in sticky nonsticky; do
+  if /usr/bin/python3 - "$PWD/quectel-usbnet" "$sticky_source_dir/tool" "$tmp/source-copy" "$source_user_uid" "$(id -g)" "$parent_mode" <<'PY'
+import os, stat, sys
+script, source, destination, uid, gid, mode = sys.argv[1:]
+code = open(script).read().split("<<'PYCODE'", 1)[1].split('\nPYCODE', 1)[0]
+original = os.fstat
+tmp_stat = os.stat('/tmp')
+root_stat = os.stat('/')
+def fake_fstat(fd):
+    info = original(fd)
+    if (info.st_dev, info.st_ino) == (root_stat.st_dev, root_stat.st_ino):
+        values = list(info)
+        values[stat.ST_UID] = 0
+        return os.stat_result(values)
+    if (info.st_dev, info.st_ino) == (tmp_stat.st_dev, tmp_stat.st_ino):
+        values = list(info)
+        values[stat.ST_UID] = 0
+        values[stat.ST_MODE] = (info.st_mode | 0o002 | stat.S_ISVTX) if mode == 'sticky' else ((info.st_mode | 0o002) & ~stat.S_ISVTX)
+        return os.stat_result(values)
+    return info
+os.fstat = fake_fstat
+sys.argv = ['-', source, destination, uid, uid, gid, uid]
+exec(code)
+PY
+  then result=accepted; else result=refused; fi
+  if [[ $parent_mode == sticky && $result == accepted ]] || [[ $parent_mode == nonsticky && $result == refused ]]; then ok "uid-0-owned $parent_mode other-writable parent is $result"; else fail "uid-0-owned $parent_mode other-writable parent is $result"; fi
+done
+rm -rf "$sticky_source_dir"
+source_test_dir=$(mktemp -d "$PWD/.q38-source.XXXXXX")
+trap 'rm -rf "$source_test_dir"; cleanup' EXIT
+printf 'safe source\n' >"$source_test_dir/tool"
+chmod 644 "$source_test_dir/tool"
+if trusted_source_copy "$source_test_dir/tool" "$tmp/source-copy" "$source_root_uid" "$source_user_uid"; then ok "trusted user-owned source is accepted"; else fail "trusted user-owned source is accepted"; fi
+chmod 664 "$source_test_dir/tool"
+if (trusted_source_copy "$source_test_dir/tool" "$tmp/source-copy" "$source_root_uid" "$source_user_uid") >/dev/null 2>&1; then fail "group-writable source is refused"; else ok "group-writable source is refused"; fi
+chmod 644 "$source_test_dir/tool"
+out=$(trusted_source_copy "$source_test_dir/tool" "$tmp/source-copy" "$source_root_uid" 123456 2>&1) || true
+expect_contains "source owned by another user is refused" "$out" "unsafe source file"
+chmod 707 "$source_test_dir"
+if (trusted_source_copy "$source_test_dir/tool" "$tmp/source-copy" "$source_root_uid" "$source_user_uid") >/dev/null 2>&1; then fail "other-writable source parent is refused"; else ok "other-writable source parent is refused"; fi
+chmod 770 "$source_test_dir"
+if (trusted_source_copy "$source_test_dir/tool" "$tmp/source-copy" "$source_root_uid" "$source_user_uid") >/dev/null 2>&1; then fail "group-writable source parent is refused"; else ok "group-writable source parent is refused"; fi
+chmod 700 "$source_test_dir"
+# The source tree has safe ancestors. Map the sandbox's
+# root-owned ancestors through the same invoking-user path used with sudo.
+export SUDO_UID=$source_root_uid
+hooktool="$source_test_dir/hooktool"
 cat >"$hooktool" <<'HT'
 #!/usr/bin/env bash
 echo "hook ran: $*" | tee -a "$HOOK_LOG"
 HT
-chmod +x "$hooktool"
-export HOOK_LOG="$tmp/hook.log" QUECTEL_RESUME_DELAY=0 QUECTEL_RESUME_LOGGER=cat
-export RUN_ARGS="$tmp/run-args" QUECTEL_RESUME_RUN="$tmp/systemd-run"
-cat >"$QUECTEL_RESUME_RUN" <<'RUN'
+chmod 755 "$hooktool"
+export HOOK_LOG="$tmp/hook.log" RUN_ARGS="$tmp/run-args"
+cat >"$tmp/systemd-run" <<'RUN'
 #!/bin/sh
 printf '%s\n' "$@" >"$RUN_ARGS"
 while [ "$1" != -- ]; do shift; done
 shift
 "$@"
 RUN
-chmod +x "$QUECTEL_RESUME_RUN"
+chmod +x "$tmp/systemd-run"
+cat >"$tmp/logger" <<'LOGGER'
+#!/bin/sh
+tee -a "${JOURNAL:-/dev/null}"
+LOGGER
+chmod +x "$tmp/logger"
+prepare_test_hook() {
+  sed -e "s|/usr/bin/systemd-run|$tmp/systemd-run|g" \
+    -e "s|/usr/bin/logger|$tmp/logger|g" \
+    -e "s|/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin|/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOOK_LOG=$HOOK_LOG RELEASE=${RELEASE:-$tmp/release}|" \
+    -e 's/ quectel-usbnet-resume 5 / quectel-usbnet-resume 0 /' "$hook" >"$tmp/test-hook"
+  chmod +x "$tmp/test-hook"
+}
 : >"$HOOK_LOG"
 cmd_install_resume_hook --tool "$hooktool" >/dev/null
 hook="$SLEEP_HOOK_DIR/quectel-usbnet-recover"
@@ -666,6 +789,7 @@ if [ -x "$copy" ]; then ok "install writes an executable copy of the tool"; else
 expect_eq "the copy is mode 0755" "$(stat -c %a "$copy")" 755
 expect_eq "the copy is the given source" "$(cat "$copy")" "$(cat "$hooktool")"
 hook_text=$(cat "$hook")
+if [[ $hook_text == *QUECTEL_RESUME_* ]]; then fail "generated hook has no resume environment overrides"; else ok "generated hook has no resume environment overrides"; fi
 expect_contains "the hook runs only the root-owned copy" "$hook_text" "tool=\"$copy\""
 for bad in "$hooktool" "$HOME" "$HERE" "$TOOL"; do
   if [[ $hook_text == *"$bad"* ]]; then
@@ -674,13 +798,18 @@ for bad in "$hooktool" "$HOME" "$HERE" "$TOOL"; do
     ok "the hook never names a source or user path"
   fi
 done
+expect_contains "the hook starts bash with a scrubbed environment" "$hook_text" 'timeout 300 /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/bash "$3" recover --from-hook'
+chmod 666 "$hooktool"
+if (cmd_install_resume_hook --tool "$hooktool") >/dev/null 2>&1; then fail "install refuses an unsafe source"; else ok "install refuses an unsafe source"; fi
+chmod 755 "$hooktool"
 expect_contains "the hook is time limited" "$hook_text" "timeout"
 if printf '%s\n' "$hook_text" | grep -Eq '(^|[[:space:]])&[[:space:]]*$'; then fail "the hook has no bare background operator"; else ok "the hook has no bare background operator"; fi
 
-"$hook" pre suspend
+prepare_test_hook
+"$tmp/test-hook" pre suspend
 sleep 0.5
 expect_eq "the hook does nothing before suspend" "$(cat "$HOOK_LOG")" ""
-hook_output=$("$hook" post suspend)
+hook_output=$("$tmp/test-hook" post suspend)
 expect_contains "recovery output reaches the logger" "$hook_output" "hook ran: recover --from-hook"
 for _ in $(seq 1 50); do
   [ -s "$HOOK_LOG" ] && break
@@ -692,7 +821,8 @@ expect_contains "runner collects the unit" "$(cat "$RUN_ARGS")" "--collect"
 expect_contains "runner uses the fixed unit" "$(cat "$RUN_ARGS")" "--unit=quectel-usbnet-resume"
 expect_contains "the hook tells recover it is the hook" "$(cat "$HOOK_LOG")" "hook ran: recover --from-hook"
 : >"$HOOK_LOG"
-out=$(QUECTEL_RESUME_RUN="$tmp/missing-runner" "$hook" post suspend 2>&1)
+sed "s|$tmp/systemd-run|$tmp/missing-runner|" "$tmp/test-hook" >"$tmp/missing-hook"
+out=$(sh "$tmp/missing-hook" post suspend 2>&1)
 expect_contains "missing runner is refused" "$out" "refusing to run: systemd-run is missing"
 expect_eq "missing runner does not recover" "$(cat "$HOOK_LOG")" ""
 cat >"$tmp/fail-runner" <<'RUN'
@@ -700,7 +830,8 @@ cat >"$tmp/fail-runner" <<'RUN'
 exit 1
 RUN
 chmod +x "$tmp/fail-runner"
-out=$(QUECTEL_RESUME_RUN="$tmp/fail-runner" "$hook" post suspend 2>&1)
+sed "s|$tmp/systemd-run|$tmp/fail-runner|" "$tmp/test-hook" >"$tmp/fail-hook"
+out=$(sh "$tmp/fail-hook" post suspend 2>&1)
 expect_contains "runner failure is logged as a start failure" "$out" "could not start the recovery unit"
 # Wait (bounded) until nothing holds the hook's lock.
 wait_lock_free() {
@@ -715,7 +846,7 @@ wait_lock_free || true
 
 # Single flight: a second resume while a recovery is running does nothing, and the
 # lock is held by the whole background run, not just until the hook returns.
-blocktool="$tmp/blocktool"
+blocktool="$source_test_dir/blocktool"
 cat >"$blocktool" <<'BT'
 #!/bin/sh
 # quectel-usbnet: read or change the USB network mode
@@ -727,20 +858,19 @@ while [ ! -e "$RELEASE" ] && [ "$n" -lt 150 ]; do
 done
 echo "recover finished" >>"$HOOK_LOG"
 BT
-chmod +x "$blocktool"
+chmod 755 "$blocktool"
 export RELEASE="$tmp/release" JOURNAL="$tmp/journal"
 rm -f "$RELEASE" "$JOURNAL"
 : >"$HOOK_LOG"
 cmd_install_resume_hook --tool "$blocktool" >/dev/null
-saved_logger=$QUECTEL_RESUME_LOGGER
-export QUECTEL_RESUME_LOGGER="tee -a $JOURNAL"
-"$hook" post suspend &
+prepare_test_hook
+"$tmp/test-hook" post suspend &
 hook_pid=$!
 for _ in $(seq 1 50); do
   grep -q "recover started" "$HOOK_LOG" && break
   sleep 0.1
 done
-"$hook" post suspend
+"$tmp/test-hook" post suspend
 for _ in $(seq 1 50); do
   [ -s "$JOURNAL" ] && break
   sleep 0.1
@@ -761,7 +891,7 @@ for _ in $(seq 1 50); do
 done
 if wait_lock_free; then ok "the lock is released when the recovery ends"; else fail "the lock is released when the recovery ends"; fi
 rm -f "$RELEASE"
-"$hook" post suspend &
+"$tmp/test-hook" post suspend &
 hook_pid=$!
 for _ in $(seq 1 50); do
   [ "$(grep -c 'recover started' "$HOOK_LOG")" -ge 2 ] && break
@@ -776,51 +906,51 @@ rm -f "$LOCK_FILE"
 : >"$LOCK_FILE"
 chmod 0644 "$LOCK_FILE"
 : >"$HOOK_LOG"
-"$hook" post suspend
+"$tmp/test-hook" post suspend
 sleep 0.5
 expect_eq "a world-readable lock file is refused" "$(grep -c 'recover started' "$HOOK_LOG")" 0
 rm -f "$LOCK_FILE"
 ln -s "$tmp/symlink-target" "$LOCK_FILE"
-"$hook" post suspend
+"$tmp/test-hook" post suspend
 sleep 0.5
 expect_eq "a symlinked lock file is refused" "$(grep -c 'recover started' "$HOOK_LOG")" 0
 rm -f "$LOCK_FILE"
 ln -s "$tmp/nonexistent-target" "$LOCK_FILE"
-"$hook" post suspend
+"$tmp/test-hook" post suspend
 sleep 0.5
 expect_eq "a dangling symlinked lock file is refused" "$(grep -c 'recover started' "$HOOK_LOG")" 0
 if [ -e "$tmp/nonexistent-target" ]; then fail "the lock path was not followed to create a file"; else ok "the lock path was not followed to create a file"; fi
 rm -f "$LOCK_FILE" "$tmp/nonexistent-target"
-export QUECTEL_RESUME_LOGGER=$saved_logger
 rm -f "$RELEASE"
 cmd_install_resume_hook --tool "$hooktool" >/dev/null
+prepare_test_hook
 
 # The hook refuses a copy that something else could have edited.
 : >"$HOOK_LOG"
 chmod 775 "$copy"
-"$hook" post suspend
+"$tmp/test-hook" post suspend
 sleep 0.5
 expect_eq "the hook refuses a group-writable copy" "$(cat "$HOOK_LOG")" ""
 chmod 757 "$copy"
-"$hook" post suspend
+"$tmp/test-hook" post suspend
 sleep 0.5
 expect_eq "the hook refuses an other-writable copy" "$(cat "$HOOK_LOG")" ""
 chmod 755 "$copy"
 chmod 777 "$LIBEXEC_DIR"
-"$hook" post suspend
+"$tmp/test-hook" post suspend
 sleep 0.5
 expect_eq "the hook refuses a copy in a writable directory" "$(cat "$HOOK_LOG")" ""
 chmod 755 "$LIBEXEC_DIR"
 mv "$copy" "$copy.real"
 ln -s "$copy.real" "$copy"
-"$hook" post suspend
+"$tmp/test-hook" post suspend
 sleep 0.5
 expect_eq "the hook refuses a symlinked copy" "$(cat "$HOOK_LOG")" ""
 rm -f "$copy"
 mv "$copy.real" "$copy"
 # the stand-in owner is the current user; a different owner is refused too
-sed -i "s/-user $ROOT_UID /-user 99999 /" "$hook"
-"$hook" post suspend
+sed -i "s/-user $ROOT_UID /-user 99999 /" "$tmp/test-hook"
+"$tmp/test-hook" post suspend
 sleep 0.5
 expect_eq "the hook refuses a copy with the wrong owner" "$(cat "$HOOK_LOG")" ""
 
@@ -830,8 +960,9 @@ cat >"$hooktool" <<'HT'
 echo "hook ran v2: $*" >>"$HOOK_LOG"
 HT
 cmd_install_resume_hook --tool "$hooktool" >/dev/null
+prepare_test_hook
 expect_contains "re-running install updates the copy" "$(cat "$copy")" "v2"
-"$hook" post suspend
+"$tmp/test-hook" post suspend
 for _ in $(seq 1 50); do
   [ -s "$HOOK_LOG" ] && break
   sleep 0.1

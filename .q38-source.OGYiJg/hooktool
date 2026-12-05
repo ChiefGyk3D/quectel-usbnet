@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+echo "hook ran v2: $*" >>"$HOOK_LOG"

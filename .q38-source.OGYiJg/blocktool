@@ -1,0 +1,9 @@
+#!/bin/sh
+# quectel-usbnet: read or change the USB network mode
+echo "recover started: $*" >>"$HOOK_LOG"
+n=0
+while [ ! -e "$RELEASE" ] && [ "$n" -lt 150 ]; do
+  sleep 0.1
+  n=$((n + 1))
+done
+echo "recover finished" >>"$HOOK_LOG"

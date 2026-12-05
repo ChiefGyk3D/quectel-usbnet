@@ -27,6 +27,38 @@
 # rung at a time.
 set -euo pipefail
 
+# The hook and root entry points start bash with a scrubbed environment; in-script cleanup is defense in depth.
+secure_environment() {
+  local name
+  while IFS= read -r name; do
+    [ "$name" = secure_environment ] || unset -f "$name"
+  done < <(compgen -A function)
+  unset BASH_ENV ENV CDPATH GLOBIGNORE
+  while IFS= read -r name; do
+    case $name in
+      QUECTEL_* | RECOVER_* | USB_SYSFS | USB_DRIVERS | DEV_ROOT | TTY_SYSFS | MMCLI | NMCLI | SYSTEMCTL | SLEEP_HOOK_DIR | LIBEXEC_DIR)
+        unset "$name"
+        ;;
+    esac
+  done < <(compgen -e)
+  PATH=/usr/sbin:/usr/bin:/sbin:/bin
+  HOME=/root
+  XDG_RUNTIME_DIR=/run/user/0
+  XDG_STATE_HOME=/root/.local/state
+  XDG_CONFIG_HOME=/root/.config
+  TMPDIR=/tmp
+  export PATH HOME XDG_RUNTIME_DIR XDG_STATE_HOME XDG_CONFIG_HOME TMPDIR
+  MMCLI=/usr/bin/mmcli
+  NMCLI=/usr/bin/nmcli
+  SYSTEMCTL=/usr/bin/systemctl
+  RECOVER_SLEEP=/usr/bin/sleep
+  export MMCLI NMCLI SYSTEMCTL RECOVER_SLEEP
+}
+
+if [ "$EUID" -eq 0 ] || { [ "${1:-}" = recover ] && [[ " ${*} " == *' --from-hook '* ]]; }; then
+  secure_environment
+fi
+
 VERSION="0.1.0"
 QUECTEL_VID="2c7c"
 AT_TIMEOUT=3
@@ -42,6 +74,8 @@ RECOVER_PID="0620"
 # RECOVER_HOOK_DEADLINE (seconds) stops starting new rungs before the hook's
 # own 300 second timeout kills the run.
 USB_SYSFS=${USB_SYSFS:-/sys/bus/usb/devices}
+DEV_ROOT=${DEV_ROOT:-/dev}
+TTY_SYSFS=${TTY_SYSFS:-/sys/class/tty}
 USB_DRIVERS=${USB_DRIVERS:-/sys/bus/usb/drivers}
 MMCLI=${MMCLI:-mmcli}
 SYSTEMCTL=${SYSTEMCTL:-systemctl}
@@ -185,6 +219,27 @@ quectel_devices() {
       echo "$dir"
     fi
   done
+}
+
+# Validate a canonical tty node and its sysfs ancestry against one USB device.
+port_is_character() { [ -c "$1" ]; }
+validate_port() {
+  local path=$1 dev=$2 canonical name tty_device usb_device ancestor
+  canonical=$(readlink -e -- "$path") || return 1
+  [[ $canonical =~ ^${DEV_ROOT}/ttyUSB[0-9]+$ ]] || return 1
+  port_is_character "$canonical" || return 1
+  name=${canonical##*/}
+  tty_device=$(readlink -e -- "$TTY_SYSFS/$name/device") || return 1
+  usb_device=$(readlink -e -- "$dev") || return 1
+  [[ $tty_device == "$usb_device"/* ]] || return 1
+  ancestor=$tty_device
+  while [ "$ancestor" != "$usb_device" ]; do
+    [ ! -e "$ancestor/idVendor" ] || return 1
+    ancestor=${ancestor%/*}
+  done
+  [ "$(cat "$usb_device/idVendor" 2>/dev/null)" = "$QUECTEL_VID" ] || return 1
+  [ "$(cat "$usb_device/idProduct" 2>/dev/null)" = "$RECOVER_PID" ] || return 1
+  VALIDATED_PORT=$canonical
 }
 
 # The network driver bound to any interface of a USB device, or nothing.
@@ -967,21 +1022,22 @@ cmd_recover() {
 
 # The hook runs as root after every resume, so it must run only a root-owned
 # copy of this tool and refuse to run it if anything could have edited it.
-# The owner is baked in at install time; the hook reads nothing from its environment
-# except the optional runner, logger and delay used by the tests.
+# The owner is baked in at install time; commands and timing are fixed.
 hook_text() {
   local tool=$1
   cat <<EOF
 #!/bin/sh
 $HOOK_MARK
 # systemd runs this with "pre|post" and "suspend|hibernate|..." on every sleep.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 # After resume it starts a transient systemd unit, outside the sleep service cgroup,
 # so recovery survives that service exiting and does not delay resume. It has a
 # 300 second limit and logs to the journal (tag quectel-usbnet). It passes
 # --from-hook: after a resume no cellular session exists to protect. Remove the file to turn it off.
 tool="$tool"
 lock="$LOCK_FILE"
-log() { \${QUECTEL_RESUME_LOGGER:-logger -t quectel-usbnet}; }
+log() { /usr/bin/logger -t quectel-usbnet; }
 safe() { [ -n "\$(find "\$1" -maxdepth 0 -type "\$2" -user $ROOT_UID ! -perm /022 2>/dev/null)" ]; }
 private() { [ -n "\$(find "\$1" -maxdepth 0 -type f -user $ROOT_UID ! -perm /077 2>/dev/null)" ]; }
 case "\$1" in
@@ -994,7 +1050,7 @@ case "\$1" in
       echo "refusing to run: flock is missing or \$lock is not a private root-owned file in a root-owned directory" | log
       exit 0
     fi
-    runner="\${QUECTEL_RESUME_RUN:-/usr/bin/systemd-run}"
+    runner="/usr/bin/systemd-run"
     if [ ! -x "\$runner" ]; then
       echo "refusing to run: systemd-run is missing" | log
       exit 0
@@ -1005,11 +1061,11 @@ case "\$1" in
       umask 077
       exec 9>>"\$2"
       if ! flock -n 9; then
-        echo "recovery already running; this resume does nothing" | \$4
+        echo "recovery already running; this resume does nothing" | /usr/bin/logger -t quectel-usbnet
         exit 0
       fi
-      timeout 300 "\$3" recover --from-hook 2>&1 | \$4
-    ' quectel-usbnet-resume "\${QUECTEL_RESUME_DELAY:-5}" "\$lock" "\$tool" "\${QUECTEL_RESUME_LOGGER:-logger -t quectel-usbnet}"; then
+      timeout 300 /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/bash "\$3" recover --from-hook 2>&1 | /usr/bin/logger -t quectel-usbnet
+    ' quectel-usbnet-resume 5 "\$lock" "\$tool"; then
       echo "could not start the recovery unit (systemd-run failed; an earlier recovery may still be running)" | log
     fi
     ;;
@@ -1032,8 +1088,64 @@ copy_has_header() {
   [ -f "$1" ] && [ ! -L "$1" ] && grep -qF "$COPY_MARK" "$1"
 }
 
+# Open each component without following symlinks, then copy from the checked
+# descriptor. The directory descriptors keep rename races from redirecting us.
+trusted_source_copy() {
+  /usr/bin/python3 -I - "$1" "$2" "$3" "$4" "$ROOT_GID" "$ROOT_UID" <<'PYCODE'
+import os, stat, sys, tempfile
+
+source, destination, root_uid, user_uid, root_gid, destination_uid = sys.argv[1:]
+root_uid, root_gid = int(root_uid), int(root_gid)
+allowed = {root_uid}
+if user_uid.isascii() and user_uid.isdecimal() and int(user_uid) != 0:
+    allowed.add(int(user_uid))
+parts = os.path.abspath(source).split('/')[1:]
+fd = None
+temporary = None
+try:
+    directory = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    unsafe_parent = False
+    try:
+        for part in [''] + parts[:-1]:
+            if part:
+                next_directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+                os.close(directory)
+                directory = next_directory
+            info = os.fstat(directory)
+            protected_shared = info.st_uid in {0, root_uid} and info.st_mode & stat.S_ISVTX
+            if info.st_uid not in allowed | {0} or (info.st_mode & 0o022 and not protected_shared):
+                unsafe_parent = True
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+    finally:
+        os.close(directory)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid not in allowed or info.st_mode & 0o022:
+        raise ValueError('unsafe source file')
+    if unsafe_parent:
+        raise ValueError('unsafe source parent directory')
+    out, temporary = tempfile.mkstemp(prefix='.quectel-usbnet-', dir=os.path.dirname(destination))
+    with os.fdopen(out, 'wb') as output, os.fdopen(fd, 'rb') as input_file:
+        fd = None
+        while chunk := input_file.read(1024 * 1024):
+            output.write(chunk)
+        output.flush()
+        os.fchown(output.fileno(), int(destination_uid), root_gid)
+        os.fchmod(output.fileno(), 0o755)
+    os.replace(temporary, destination)
+    temporary = None
+except (OSError, ValueError) as error:
+    print(f'refusing resume tool source: {error}', file=sys.stderr)
+    sys.exit(1)
+finally:
+    if fd is not None:
+        os.close(fd)
+    if temporary is not None:
+        os.unlink(temporary)
+PYCODE
+}
+
 cmd_install_resume_hook() {
-  local dry=false src="" target copy
+  local dry=false src="" target copy invoking_uid=""
   while [ $# -gt 0 ]; do
     case $1 in
       --dry-run)
@@ -1049,7 +1161,6 @@ cmd_install_resume_hook() {
     esac
   done
   [ -n "$src" ] || src=${BASH_SOURCE[0]}
-  src=$(readlink -f "$src")
   target="$SLEEP_HOOK_DIR/$HOOK_NAME"
   copy="$LIBEXEC_DIR/$COPY_NAME"
   if $dry; then
@@ -1063,7 +1174,6 @@ cmd_install_resume_hook() {
     reexec_root install-resume-hook --tool "$src"
     return $?
   fi
-  [ -f "$src" ] || die "$src is not a file; pass --tool PATH to the script to copy"
   # Everything is checked before anything is written.
   if [ -e "$target" ] || [ -L "$target" ]; then
     hook_is_ours "$target" || die "$target exists and was not written by quectel-usbnet; not overwriting it"
@@ -1075,7 +1185,12 @@ cmd_install_resume_hook() {
   mkdir -p "$SLEEP_HOOK_DIR"
   root_safe "$LIBEXEC_DIR" d || die "$LIBEXEC_DIR is not safe: it must be a directory owned by root that group and others cannot write"
   root_safe "$SLEEP_HOOK_DIR" d || die "$SLEEP_HOOK_DIR is not safe: it must be a directory owned by root that group and others cannot write"
-  install -m 0755 -o "$ROOT_UID" -g "$ROOT_GID" "$src" "$copy"
+  if [[ ${SUDO_UID:-} =~ ^[0-9]+$ ]] && [[ ${SUDO_UID} =~ [1-9] ]]; then
+    invoking_uid=$SUDO_UID
+  elif [[ ${PKEXEC_UID:-} =~ ^[0-9]+$ ]] && [[ ${PKEXEC_UID} =~ [1-9] ]]; then
+    invoking_uid=$PKEXEC_UID
+  fi
+  trusted_source_copy "$src" "$copy" "$ROOT_UID" "$invoking_uid" || die "refusing unsafe resume tool source"
   hook_text "$copy" >"$target.new"
   chmod 0755 "$target.new"
   mv -f "$target.new" "$target"
@@ -1161,6 +1276,15 @@ cmd_set() {
     [ "${#devs[@]}" -gt 0 ] || die "no Quectel USB device found; run 'quectel-usbnet status'"
     [ "${#devs[@]}" -eq 1 ] || die "more than one Quectel device; pass --port /dev/ttyUSBn for the one you mean"
     dev=${devs[0]}
+  else
+    for dev in "${devs[@]}"; do
+      if validate_port "$port" "$dev"; then
+        port=$VALIDATED_PORT
+        break
+      fi
+      dev=""
+    done
+    [ -n "$dev" ] || die "invalid port: expected a ttyUSB character device belonging to a 2c7c:0620 Quectel USB device"
   fi
 
   if mm_active; then
@@ -1178,7 +1302,7 @@ cmd_set() {
 
   current_raw=$(at_cmd "$port" 'AT+QCFG="usbnet"') || die "cannot talk to $port"
   current=$(printf '%s' "$current_raw" | parse_usbnet)
-  [ -n "$current" ] || die "could not read the usbnet mode (got: $(printf '%s' "$current_raw" | tr '\r\n' '  '))"
+  [ -n "$current" ] || die "could not read the usbnet mode from the modem response"
   say "current mode: $(value_to_name "$current") (usbnet $current)"
   say "rollback:     quectel-usbnet set $(value_to_name "$current")"
   if [ "$current" = "$value" ]; then
